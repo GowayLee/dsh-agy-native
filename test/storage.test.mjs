@@ -16,7 +16,6 @@ import {
   AGY_STATE_DIRNAME,
   AcpWorkerClient,
   AgyAcpAdapter,
-  AgyModelCatalog,
   AgyStorageGc,
   MAX_USER_INPUT_STEP_BYTES,
   SUMMARIES_DB_MAX_BYTES,
@@ -104,7 +103,7 @@ function fixture(t, { transportIdleGraceMs, idleTtlMs, catalogCache = false } = 
     };
     const adapter = new AgyAcpAdapter({
       getConfig: () => cfg,
-      catalog: new AgyModelCatalog(path.join(dir, 'catalog-cache')),
+      cacheDir: path.join(dir, 'catalog-cache'),
       logger,
       transportIdleGraceMs,
       geminiDir,
@@ -352,7 +351,10 @@ test('host idle exit awaits the age sweep before the summaries check, so a swept
   assert.equal(fs.existsSync(expiredDb), false);
   assert.ok(fs.existsSync(path.join(f.stateDir, 'conversations', `${warmSessionId}.db`)), 'the warm session is untouched');
   const logIndex = (pattern) => f.logs.findIndex(([, msg]) => pattern.test(msg));
-  assert.ok(logIndex(/age sweep \(7d\) removed 4 item\(s\)/) < logIndex(/removed conversation_summaries\.db \(stale after session cleanup\)/), 'sweep before summaries removal');
+  assert.ok(
+    logIndex(/age sweep \(7d\) removed 4 item\(s\)/) < logIndex(/removed conversation_summaries\.db \(stale after session cleanup\)/),
+    `sweep before summaries removal; log order was:\n${f.logs.map(([level, msg]) => `${level} ${msg}`).join('\n')}`,
+  );
   assert.ok(logIndex(/removed conversation_summaries\.db/) >= 0);
 });
 

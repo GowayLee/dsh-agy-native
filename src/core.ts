@@ -1,11 +1,15 @@
 export {
   EFFORT_ORDER,
+  REASONING_LEVELS,
   type AcpAvailableModel,
   type AcpPromptPart,
   type AcpPromptResponse,
   type AcpPromptUsage,
   type AcpSubscriptionTier,
+  type AcpUsageUpdate,
   type AgyEffortSlug,
+  type AgyModelRule,
+  type AgyReasoningLevel,
   type AgyReplayMetadata,
   type CatalogModelEntry,
   type CatalogSnapshot,
@@ -30,7 +34,9 @@ export {
   buildCatalogEntries,
   clampEffectiveContextWindow,
   defaultContextWindowForModel,
+  familyIdOf,
   type AgyModelCatalogOptions,
+  type CatalogPolicy,
 } from './catalog.js';
 
 export {
@@ -101,14 +107,10 @@ export {
 export {
   AgyWorkerPool,
   AgyWorkerSlot,
-  IMPLICIT_CACHE_TTL_MS,
   SharedTransport,
-  createInFlightTurnUsageState,
-  estimateIntermediateStepUsage,
+  diffTurnUsage,
   mapAcpUsageToDsh,
-  reconcileFinalStepUsage,
   type HostStaleReasonProbe,
-  type InFlightTurnUsageState,
 } from './worker-pool.js';
 
 export { AgyAcpAdapter } from './adapter.js';

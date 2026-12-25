@@ -24,20 +24,18 @@ import {
   computeHistoryPrefixDigest,
   computeToolsFingerprint,
   convertDshMessagesToAgySteps,
-  createInFlightTurnUsageState,
   createSanitizedAgyEnv,
+  diffTurnUsage,
   encodeMcpToolName,
-  estimateIntermediateStepUsage,
   formatHarnessGuidelines,
   hostExeMismatch,
   hydrateAgyConversationDb,
   isAmbientContextMessage,
   isInBandStreamInterruptedNotice,
   isStaleHostSpawnError,
+  mapAcpUsageToDsh,
   planSessionSync,
   plannerPayloadHasToolCalls,
-  reconcileFinalStepUsage,
-
   resolveAgyAcpConfig,
   resolveAgyBinary,
   sanitizeMcpToolArguments,
@@ -115,7 +113,7 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
       { modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
     ];
 
-    const entries = buildCatalogEntries(rawModels);
+    const entries = buildCatalogEntries(rawModels, { models: [], maxContextWindow: 500_000 });
     assert.equal(entries.length, 4);
 
     const hydrogen = entries.find((e) => e.id === 'gemini-4-hydrogen');
@@ -1075,68 +1073,58 @@ test('planSessionSync detects mid-turn compaction during resolve-pending-tools a
   assert.equal(legacyResume.resumeAcpSessionId, 'sess-legacy');
 });
 
-test('reconcileFinalStepUsage preserves exact cumulative billing while keeping final-step context occupancy single-step', () => {
-  // Warm 6-step turn where prior turn established cachedPromptBaseline = 175_000
-  const turnState = createInFlightTurnUsageState();
-  let baseline = 175_000;
-  const emitted = [];
+test('diffTurnUsage turns agy\'s running turnUsage totals into per-step usage (measured agy 1.6.4 frames) and never estimates', () => {
+  // The two turnUsage frames of a real one-tool-call turn on gemini-helium-low
+  // (docs/designs/agy-native-fork-refactor.md §7, M-multistep-usage.ndjson).
+  const step1 = { inputTokens: 11_978, outputTokens: 80, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 48, totalTokens: 12_058 };
+  const step2 = { inputTokens: 14_306, outputTokens: 107, cachedReadTokens: 9_761, cachedWriteTokens: 0, thoughtTokens: 66, totalTokens: 24_174 };
 
-  for (const used of [180_000, 182_000, 184_000, 186_000, 188_000]) {
-    turnState.toolBatchCount += 1;
-    const { usage, nextCachedPromptBaseline } = estimateIntermediateStepUsage({
-      stepUsedTokens: used,
-      emittedOutputChars: 800,
-      cachedPromptBaseline: baseline,
-    });
-    baseline = nextCachedPromptBaseline;
-    turnState.emittedInput += usage.inputTokens;
-    turnState.emittedOutput += usage.outputTokens;
-    turnState.emittedCacheRead += usage.cacheReadTokens ?? 0;
-    turnState.emittedSteps += 1;
-    emitted.push(usage);
+  const first = diffTurnUsage(undefined, step1);
+  assert.deepEqual(first, { inputTokens: 11_978, outputTokens: 80, totalTokens: 12_058, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 48 });
+  const second = diffTurnUsage(step1, step2);
+  // agy's own `used` for that step was 12_116: the difference reproduces it exactly.
+  assert.deepEqual(second, { inputTokens: 2_328, outputTokens: 27, totalTokens: 12_116, cacheReadTokens: 9_761, cacheWriteTokens: 0, reasoningTokens: 18 });
+
+  // Conservation over the whole prompt: the chunks sum to the final running total ...
+  const final = mapAcpUsageToDsh(step2);
+  for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'totalTokens']) {
+    assert.equal(first[key] + second[key], final[key], key);
   }
+  // ... so the final PromptResponse.usage, which agy sets to that total, leaves nothing to add.
+  assert.equal(diffTurnUsage(step2, step2).totalTokens, 0);
+  assert.equal(diffTurnUsage(step2, undefined), undefined);
 
-  turnState.lastStepUsed = 190_000;
-  const { usage: finalUsage } = reconcileFinalStepUsage(
-    {
-      inputTokens: 19_223,
-      outputTokens: 3_745,
-      cachedReadTokens: 1_089_736,
-      cachedWriteTokens: 0,
-      thoughtTokens: 2_404,
-      totalTokens: 1_112_704,
-    },
-    turnState,
-  );
+  // The window-announcement frame (`used: 0`, no turnUsage) carries no counters: nothing to report.
+  assert.equal(mapAcpUsageToDsh({}).totalTokens, 0);
+  // A bucket that went backwards (agy reset a counter) contributes nothing instead of going negative.
+  const reset = diffTurnUsage(step2, { ...step2, inputTokens: 100, cachedReadTokens: 0, totalTokens: 207 });
+  assert.equal(reset.inputTokens + reset.cacheReadTokens + reset.outputTokens + reset.totalTokens, 0);
+  // Fractional counters round per snapshot, so per-step chunks still sum to the rounded total.
+  const a = { inputTokens: 1.4, outputTokens: 0, totalTokens: 1.4 };
+  const b = { inputTokens: 2.6, outputTokens: 0, totalTokens: 2.6 };
+  assert.equal(diffTurnUsage(undefined, a).inputTokens + diffTurnUsage(a, b).inputTokens, mapAcpUsageToDsh(b).inputTokens);
+});
 
-  assert.ok(finalUsage);
-  const all = [...emitted, finalUsage];
-  const totalInput = all.reduce((s, u) => s + u.inputTokens, 0);
-  const totalCacheRead = all.reduce((s, u) => s + (u.cacheReadTokens ?? 0), 0);
-  const totalPrompt = totalInput + totalCacheRead;
-  const totalOut = all.reduce((s, u) => s + u.outputTokens, 0);
-  assert.equal(totalInput, 19_223, 'Cumulative uncached input must match ACP exact total without 0.8x inflation');
-  assert.equal(totalCacheRead, 1_089_736, 'Cumulative cache read must match ACP exact total without clamping loss');
-  assert.equal(totalPrompt, 19_223 + 1_089_736);
-  assert.equal(totalOut, 3_745);
-
-  const finalPressure = finalUsage.inputTokens + (finalUsage.cacheReadTokens ?? 0);
-  assert.ok(finalPressure < 220_000, `Final step pressure (${finalPressure}) must stay ~19%, never 1.1M`);
-
-  // Fallback when an older binary emits zero intermediate usage_update frames during tool batches
-  const noUpdatesState = createInFlightTurnUsageState();
-  noUpdatesState.toolBatchCount = 5;
-  const { usage: fallbackUsage } = reconcileFinalStepUsage(
-    {
-      inputTokens: 18_000,
-      outputTokens: 3_600,
-      cachedReadTokens: 1_080_000,
-      totalTokens: 1_101_600,
-    },
-    noUpdatesState,
-  );
-  assert.ok(fallbackUsage);
-  assert.equal(fallbackUsage.inputTokens + (fallbackUsage.cacheReadTokens ?? 0), 183_000);
+test('mapAcpUsageToDsh keeps the wire contract: inputTokens excludes cached reads, output includes thought, total = prompt + output', () => {
+  const usage = mapAcpUsageToDsh({ inputTokens: 14_306, outputTokens: 107, cachedReadTokens: 9_761, cachedWriteTokens: 0, thoughtTokens: 66, totalTokens: 24_174 });
+  assert.equal(usage.inputTokens, 14_306);
+  assert.equal(usage.cacheReadTokens, 9_761);
+  assert.equal(usage.cacheWriteTokens, 0);
+  assert.equal(usage.reasoningTokens, 66);
+  assert.equal(usage.outputTokens, 107, 'agy outputTokens already contains thoughtTokens; nothing is added');
+  assert.equal(usage.totalTokens, 14_306 + 9_761 + 107);
+  // agy's total disagrees with its buckets: the mapped total follows the buckets (DSH invariant).
+  const skewed = mapAcpUsageToDsh({ inputTokens: 10, outputTokens: 5, thoughtTokens: 3, totalTokens: 999 });
+  assert.equal(skewed.outputTokens, 5);
+  assert.equal(skewed.totalTokens, 15);
+  // Thought above output: the larger wins so reasoningTokens <= outputTokens holds.
+  const clamped = mapAcpUsageToDsh({ inputTokens: 10, outputTokens: 2, thoughtTokens: 7 });
+  assert.equal(clamped.outputTokens, 7);
+  assert.equal(clamped.totalTokens, 17);
+  const negative = mapAcpUsageToDsh({ inputTokens: -3, outputTokens: 2.6 });
+  assert.equal(negative.inputTokens, 0);
+  assert.equal(negative.outputTokens, 3);
+  assert.equal('reasoningTokens' in negative, false);
 });
 
 test('trajectory split loads only current images and keeps consecutive teammate reports after the last tool result', async () => {
@@ -1174,71 +1162,6 @@ test('trajectory split loads only current images and keeps consecutive teammate 
   assert.equal(current.match(/<user_message>/g)?.length, 3);
 });
 
-test('multi-step cold-start and heavy-reasoning turns satisfy DSH token-meter invariants and preserve exact cache-hit ratio', () => {
-  const turnState = createInFlightTurnUsageState();
-  let baseline = 0;
-  const steps = [];
-
-  for (const [used, outChars, thoughtChars] of [
-    [22_400, 1_600, 1_200],
-    [30_500, 2_000, 1_600],
-    [45_600, 2_400, 2_000],
-  ]) {
-    turnState.toolBatchCount += 1;
-    const { usage, nextCachedPromptBaseline } = estimateIntermediateStepUsage({
-      stepUsedTokens: used,
-      emittedOutputChars: outChars,
-      emittedThoughtChars: thoughtChars,
-      cachedPromptBaseline: baseline,
-    });
-    baseline = nextCachedPromptBaseline;
-    turnState.emittedInput += usage.inputTokens;
-    turnState.emittedOutput += usage.outputTokens;
-    turnState.emittedCacheRead += usage.cacheReadTokens ?? 0;
-    turnState.emittedCacheWrite += usage.cacheWriteTokens ?? 0;
-    turnState.emittedReasoning += usage.reasoningTokens ?? 0;
-    turnState.emittedSteps += 1;
-    steps.push(usage);
-  }
-
-  turnState.lastStepUsed = 55_300;
-  turnState.finalStepObservedUsed = 55_300;
-  const { usage: finalStep, nextCachedPromptBaseline: nextTurnBaseline } = reconcileFinalStepUsage(
-    {
-      inputTokens: 56_500,
-      outputTokens: 1_800,
-      cachedReadTokens: 95_200,
-      cachedWriteTokens: 0,
-      thoughtTokens: 1_450,
-      totalTokens: 153_500,
-    },
-    turnState,
-  );
-
-  assert.ok(finalStep);
-  steps.push(finalStep);
-
-  for (const [idx, u] of steps.entries()) {
-    assert.equal(typeof u.cacheReadTokens, 'number', `Step ${idx + 1} must define cacheReadTokens`);
-    assert.equal(typeof u.cacheWriteTokens, 'number', `Step ${idx + 1} must define cacheWriteTokens`);
-    assert.equal(typeof u.reasoningTokens, 'number', `Step ${idx + 1} must define reasoningTokens`);
-    assert.ok(
-      u.reasoningTokens <= u.outputTokens,
-      `Step ${idx + 1} reasoningTokens (${u.reasoningTokens}) must not exceed outputTokens (${u.outputTokens})`,
-    );
-    assert.equal(
-      u.totalTokens,
-      u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens + u.outputTokens,
-      `Step ${idx + 1} totalTokens must equal knownPrompt + outputTokens`,
-    );
-  }
-
-  assert.equal(steps.reduce((s, u) => s + u.inputTokens, 0), 56_500);
-  assert.equal(steps.reduce((s, u) => s + u.cacheReadTokens, 0), 95_200);
-  assert.equal(steps.reduce((s, u) => s + u.outputTokens, 0), 1_800);
-  assert.ok(nextTurnBaseline >= 54_000, `Next turn baseline (${nextTurnBaseline}) should retain full final prompt`);
-});
-
 test('AgyModelCatalog caps Gemini 1M contextWindow to 500k by default so DSH compaction preempts agy silent CHECKPOINT', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cap-test-'));
   try {
@@ -1251,7 +1174,7 @@ test('AgyModelCatalog caps Gemini 1M contextWindow to 500k by default so DSH com
     let dynamicCap = 500_000;
     const catalog = new AgyModelCatalog({
       cacheDir: tmpDir,
-      getMaxContextWindow: () => dynamicCap,
+      getPolicy: () => ({ models: [], maxContextWindow: dynamicCap }),
     });
     catalog.update([
       { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
@@ -1263,116 +1186,12 @@ test('AgyModelCatalog caps Gemini 1M contextWindow to 500k by default so DSH com
     assert.equal(catalog.toResolvedModelInfo('agy-acp', 'gemini-4-carbon').context.contextWindow, 500_000);
     assert.equal(catalog.toResolvedModelInfo('agy-acp', 'claude-sonnet-5.5').context.contextWindow, 200_000);
 
-    dynamicCap = 0; // Uncapped
+    dynamicCap = 0; // Uncapped, read live (a volatile config edit applies without a rebuild)
     assert.equal(catalog.toResolvedModelInfo('agy-acp', 'gemini-4-carbon').context.contextWindow, 1_048_576);
+    assert.equal(catalog.refresh(), true, 'the cap change is announced to open selectors');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-});
-
-test('estimateIntermediateStepUsage & reconcileFinalStepUsage handle agy mid-turn CHECKPOINT cliff and prevent 0-pressure collapse', () => {
-  const turnState = createInFlightTurnUsageState();
-  // Step 1 hits 495k context before agy triggers hidden 500k CHECKPOINT
-  turnState.toolBatchCount += 1;
-  const s1 = estimateIntermediateStepUsage({
-    stepUsedTokens: 495_000,
-    emittedOutputChars: 1_200,
-    cachedPromptBaseline: 480_000,
-    authoritative: true,
-  });
-  assert.equal(s1.compacted, false);
-  turnState.emittedInput += s1.usage.inputTokens;
-  turnState.emittedOutput += s1.usage.outputTokens;
-  turnState.emittedCacheRead += s1.usage.cacheReadTokens ?? 0;
-  turnState.emittedSteps += 1;
-
-  // Step 2 drops sharply to 85k after internal CHECKPOINT summarization
-  turnState.toolBatchCount += 1;
-  const s2 = estimateIntermediateStepUsage({
-    stepUsedTokens: 85_000,
-    emittedOutputChars: 800,
-    cachedPromptBaseline: s1.nextCachedPromptBaseline,
-    authoritative: true,
-  });
-  assert.equal(s2.compacted, true);
-  assert.equal(s2.usage.cacheReadTokens, 0);
-  turnState.emittedInput += s2.usage.inputTokens;
-  turnState.emittedOutput += s2.usage.outputTokens;
-  turnState.emittedSteps += 1;
-
-  // Final step runs at 90k observed context, even though cumulative turn prompt includes hidden 500k checkpoint call
-  turnState.lastStepUsed = 90_000;
-  turnState.finalStepObservedUsed = 90_000;
-  const { usage: finalUsage, nextCachedPromptBaseline } = reconcileFinalStepUsage(
-    {
-      inputTokens: 210_000,
-      outputTokens: 3_000,
-      cachedReadTokens: 960_000,
-      cachedWriteTokens: 0,
-      totalTokens: 1_173_000,
-    },
-    turnState,
-  );
-  assert.ok(finalUsage);
-  const finalPressure = finalUsage.inputTokens + (finalUsage.cacheReadTokens ?? 0);
-  assert.ok(finalPressure >= 80_000 && finalPressure <= 95_000, `Final pressure (${finalPressure}) must match post-checkpoint ~88k`);
-  assert.ok(nextCachedPromptBaseline >= 80_000 && nextCachedPromptBaseline <= 95_000);
-});
-
-test('reconcileFinalStepUsage clamps 2x context spikes caused by hidden built-in read_file steps (both multi-step and 0-MCP-tool turns)', () => {
-  // Case A: Multi-step turn with 1 hidden built-in read_file + 2 MCP tool batches + final reply (4 LLM calls total, 2 emitted)
-  const multiState = createInFlightTurnUsageState();
-  let baseline = 350_000;
-  for (const used of [360_000, 365_000]) {
-    multiState.toolBatchCount += 1;
-    const { usage, nextCachedPromptBaseline } = estimateIntermediateStepUsage({
-      stepUsedTokens: used,
-      emittedOutputChars: 800,
-      cachedPromptBaseline: baseline,
-      authoritative: true,
-    });
-    baseline = nextCachedPromptBaseline;
-    multiState.emittedInput += usage.inputTokens;
-    multiState.emittedOutput += usage.outputTokens;
-    multiState.emittedCacheRead += usage.cacheReadTokens ?? 0;
-    multiState.emittedSteps += 1;
-  }
-  multiState.lastStepUsed = 372_000;
-  multiState.finalStepObservedUsed = 375_000;
-  // Cumulative prompt across 4 LLM calls (~1.46M) leaves ~735k (~2x) after subtracting 2 emitted MCP steps (~725k)
-  const { usage: multiFinal, nextCachedPromptBaseline: multiBaseline } = reconcileFinalStepUsage(
-    {
-      inputTokens: 360_000,
-      outputTokens: 2_500,
-      cachedReadTokens: 1_100_000,
-      cachedWriteTokens: 0,
-      totalTokens: 1_462_500,
-    },
-    multiState,
-  );
-  assert.ok(multiFinal);
-  const multiPressure = multiFinal.inputTokens + (multiFinal.cacheReadTokens ?? 0);
-  assert.ok(multiPressure >= 365_000 && multiPressure <= 376_000, `Multi-step final pressure (${multiPressure}) must stay ~373k, never 735k`);
-  assert.ok(multiBaseline >= 365_000 && multiBaseline <= 376_000);
-
-  // Case B: Zero-MCP-tool voice-only turn (1 hidden built-in read_file + direct reply -> totalSteps === 1, cumulative = 2x)
-  const singleState = createInFlightTurnUsageState();
-  singleState.lastStepUsed = 370_000;
-  singleState.finalStepObservedUsed = 370_000;
-  const { usage: singleFinal, nextCachedPromptBaseline: singleBaseline } = reconcileFinalStepUsage(
-    {
-      inputTokens: 360_000,
-      outputTokens: 1_000,
-      cachedReadTokens: 378_000,
-      cachedWriteTokens: 0,
-      totalTokens: 739_000,
-    },
-    singleState,
-  );
-  assert.ok(singleFinal);
-  const singlePressure = singleFinal.inputTokens + (singleFinal.cacheReadTokens ?? 0);
-  assert.ok(singlePressure >= 365_000 && singlePressure <= 371_000, `Voice-only final pressure (${singlePressure}) must stay ~369k, never 738k`);
-  assert.ok(singleBaseline >= 365_000 && singleBaseline <= 371_000);
 });
 
 test('planSessionSync never plans an in-place tail patch or a resume for auxiliary requests (allowResumeFromReplay: false)', () => {

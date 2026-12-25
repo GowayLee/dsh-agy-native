@@ -2,7 +2,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { AdapterRegistrationHandle, LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
 import { AgyAcpAdapter } from './adapter.js';
-import { AgyModelCatalog } from './catalog.js';
 import { Config, DEFAULT_PROVIDER_NAME, resolveAgyAcpConfig, type RawPluginConfig } from './config.js';
 import type { ImageBytesLoader } from './session-sync.js';
 
@@ -70,12 +69,15 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
   const adapter = new AgyAcpAdapter({
     getConfig: settings,
     geminiDir: homePath('cache', 'dsh-agy-native', 'gemini'),
-    catalog: new AgyModelCatalog({
-      cacheDir: homePath('cache', 'dsh-agy-native'),
-      getMaxContextWindow: () => settings().maxContextWindow,
-    }),
+    cacheDir: homePath('cache', 'dsh-agy-native'),
     loadImage,
     logger: ctx.logger,
+    // Every probe-driven or config-driven change of the exposed catalog (ids, order, windows,
+    // default efforts, tier) tells open selectors and settings to reload it.
+    onCatalogChanged: () => {
+      if (disposed) return;
+      ctx.emit('llm/models-updated', initial.providerId);
+    },
     onCatalogError: (err) => {
       if (disposed) return;
       if (err !== lastError) {

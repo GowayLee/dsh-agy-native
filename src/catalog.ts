@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { LlmModelBadge, LlmModelInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
+import type { AgyLogger } from './logging.js';
 import {
   EFFORT_ORDER,
   type AcpAvailableModel,
   type AcpSubscriptionTier,
   type AgyEffortSlug,
+  type AgyModelRule,
+  type AgyReasoningLevel,
   type CatalogModelEntry,
   type CatalogSnapshot,
 } from './types.js';
@@ -53,6 +56,12 @@ export function defaultContextWindowForModel(
   return clampEffectiveContextWindow(raw, maxContextWindow);
 }
 
+/** Family a raw `agy` modelId belongs to: `gemini-4-neon-xhigh` → `gemini-4-neon`; any other ID is its own family. */
+export function familyIdOf(modelId: string): string {
+  const match = EFFORT_SUFFIX_RE.exec(modelId);
+  return match ? match[1]! : modelId;
+}
+
 function chooseDefaultEffort(
   familyId: string,
   efforts: ReadonlyMap<AgyEffortSlug, string>,
@@ -67,15 +76,46 @@ function chooseDefaultEffort(
   return firstSeen;
 }
 
+/** dsh-llm rejects a default effort the family does not offer, so a configured level only applies when present. */
+function resolveDefaultEffort(
+  familyId: string,
+  efforts: ReadonlyMap<AgyEffortSlug, string>,
+  firstSeen: AgyEffortSlug,
+  requested: AgyReasoningLevel | undefined,
+): AgyEffortSlug {
+  if (requested && efforts.has(requested)) return requested;
+  return chooseDefaultEffort(familyId, efforts, firstSeen);
+}
+
+/** How the plugin configuration shapes the catalog; re-read on every build so volatile edits apply live. */
+export interface CatalogPolicy {
+  /** Families exposed to DSH, in this order; empty exposes every family agy advertises. */
+  models: readonly AgyModelRule[];
+  /** Default effort for families whose `models[]` row names none. */
+  reasoning?: AgyReasoningLevel;
+  /** Window cap for families without an absolute `models[].contextWindow` (0 = uncapped). */
+  maxContextWindow: number;
+}
+
 /**
  * Group raw ACP `availableModels` into clean DSH model families with `reasoningEfforts`
  * while preserving standalone models (`gemini-pro-orchestrator`, single-effort models, etc.).
  */
 export function buildCatalogEntries(
   rawModels: readonly AcpAvailableModel[],
+  policy: CatalogPolicy,
   observedContextWindows?: ReadonlyMap<string, number>,
-  maxContextWindow = AGY_PRE_CHECKPOINT_CONTEXT_CAP,
 ): CatalogModelEntry[] {
+  /** A `models[]` row's absolute window bypasses the cap; everything else is capped. */
+  const windowOf = (familyId: string, defaultRawId: string): number => {
+    const absolute = policy.models.find((rule) => rule.id === familyId)?.contextWindow;
+    if (absolute) return absolute;
+    const raw =
+      observedContextWindows?.get(defaultRawId) ??
+      observedContextWindows?.get(familyId) ??
+      defaultContextWindowForModel(familyId, 0);
+    return clampEffectiveContextWindow(raw, policy.maxContextWindow);
+  };
   interface DraftGroup {
     familyId: string;
     baseName: string;
@@ -130,17 +170,14 @@ export function buildCatalogEntries(
         const rawId = group.efforts.get(slug);
         if (rawId) sortedEfforts.set(slug, rawId);
       }
-      const defaultEffort = chooseDefaultEffort(
+      const requested = policy.models.find((rule) => rule.id === group.familyId)?.reasoning;
+      const defaultEffort = resolveDefaultEffort(
         group.familyId,
         sortedEfforts,
         group.firstEffort ?? 'medium',
+        requested ?? policy.reasoning,
       );
       const defaultRawId = sortedEfforts.get(defaultEffort) ?? group.rawItems[0]!.modelId;
-      const rawContextWindow =
-        observedContextWindows?.get(defaultRawId) ??
-        observedContextWindows?.get(group.familyId) ??
-        defaultContextWindowForModel(group.familyId, 0);
-      const contextWindow = clampEffectiveContextWindow(rawContextWindow, maxContextWindow);
 
       entries.push({
         id: group.familyId,
@@ -148,20 +185,17 @@ export function buildCatalogEntries(
         description: group.rawItems[0]?.description,
         effortToRawModelId: sortedEfforts,
         defaultEffort,
-        contextWindow,
+        contextWindow: windowOf(group.familyId, defaultRawId),
       });
     } else {
       const raw = group.rawItems[0]!;
-      const rawContextWindow =
-        observedContextWindows?.get(raw.modelId) ?? defaultContextWindowForModel(raw.modelId, 0);
-      const contextWindow = clampEffectiveContextWindow(rawContextWindow, maxContextWindow);
       entries.push({
         id: raw.modelId,
         name: raw.name || raw.modelId,
         description: raw.description,
         effortToRawModelId: new Map(),
         standaloneRawModelId: raw.modelId,
-        contextWindow,
+        contextWindow: windowOf(raw.modelId, raw.modelId),
       });
     }
   }
@@ -179,7 +213,11 @@ function tierBadge(tier?: AcpSubscriptionTier): LlmModelBadge | undefined {
 
 export interface AgyModelCatalogOptions {
   cacheDir?: string;
-  getMaxContextWindow?: () => number;
+  /** Current policy, re-read on every build so volatile config edits apply without a restart. */
+  getPolicy?: () => CatalogPolicy;
+  logger?: AgyLogger;
+  /** Fires whenever what `toLlmModelInfos()` exposes (ids, order, windows, defaults) or the tier changes. */
+  onChange?: () => void;
 }
 
 /**
@@ -189,13 +227,21 @@ export class AgyModelCatalog {
   #snapshot?: CatalogSnapshot;
   readonly #contextWindows = new Map<string, number>();
   readonly #cacheFilePath?: string;
-  readonly #getMaxContextWindow: () => number;
+  readonly #getPolicy: () => CatalogPolicy;
+  readonly #logger?: AgyLogger;
+  readonly #onChange?: () => void;
+  /** Policy the current entries were built with. */
+  #policySignature?: string;
+  /** Exposed catalog (listed entries and tier) announced last. */
+  #exposed?: string;
 
   constructor(opts?: string | AgyModelCatalogOptions) {
     const cacheDir = typeof opts === 'string' ? opts : opts?.cacheDir;
-    this.#getMaxContextWindow =
-      (typeof opts === 'object' && opts?.getMaxContextWindow) ||
-      (() => AGY_PRE_CHECKPOINT_CONTEXT_CAP);
+    this.#getPolicy =
+      (typeof opts === 'object' && opts?.getPolicy) ||
+      (() => ({ models: [], maxContextWindow: AGY_PRE_CHECKPOINT_CONTEXT_CAP }));
+    this.#logger = typeof opts === 'object' ? opts?.logger : undefined;
+    this.#onChange = typeof opts === 'object' ? opts?.onChange : undefined;
     // Without a cache directory the catalog lives in memory only (tests, programmatic use).
     // The plugin resolves the official DSH cache directory through the host's `dshHomePath`
     // service; this module never guesses a `~/.dsh` location on its own.
@@ -211,42 +257,43 @@ export class AgyModelCatalog {
     return this.#snapshot?.tier;
   }
 
+  /** `usage_update.size` of any raw ID of a family is the family's window; recorded under both keys. */
   recordContextWindow(modelId: string, size: number): void {
     if (!Number.isFinite(size) || size <= 0) return;
+    const familyId = familyIdOf(modelId);
+    if (this.#contextWindows.get(modelId) === size && this.#contextWindows.get(familyId) === size) return;
     this.#contextWindows.set(modelId, size);
-    if (this.#snapshot) {
-      this.#snapshot = {
-        ...this.#snapshot,
-        entries: buildCatalogEntries(
-          this.#snapshot.rawModels,
-          this.#contextWindows,
-          this.#getMaxContextWindow(),
-        ),
-      };
-    }
+    this.#contextWindows.set(familyId, size);
+    this.#rebuild();
+    this.#publish();
   }
 
   update(rawModels: readonly AcpAvailableModel[], tier?: AcpSubscriptionTier): CatalogSnapshot {
-    const entries = buildCatalogEntries(
-      rawModels,
-      this.#contextWindows,
-      this.#getMaxContextWindow(),
-    );
+    const previous = this.#snapshot;
+    const merged = this.#withPinnedFamilies(rawModels, previous);
     const next: CatalogSnapshot = {
       updatedAt: Date.now(),
-      tier: tier ?? this.#snapshot?.tier,
-      rawModels: [...rawModels],
-      entries,
+      tier: tier ?? previous?.tier,
+      rawModels: merged,
+      entries: this.#entriesFor(merged),
     };
     this.#snapshot = next;
     this.#saveToDisk(next);
+    this.#publish();
     return next;
   }
 
+  /** Announce the exposed catalog again; true when it differs from what was announced last. */
+  refresh(): boolean {
+    this.#syncPolicy();
+    return this.#publish();
+  }
+
   toLlmModelInfos(provider: string): LlmModelInfo[] {
+    this.#syncPolicy();
     if (!this.#snapshot) return [];
     const badge = tierBadge(this.#snapshot.tier);
-    return this.#snapshot.entries.map((entry) => ({
+    return this.#listedEntries().map((entry) => ({
       provider,
       id: entry.id,
       name: entry.name,
@@ -295,7 +342,8 @@ export class AgyModelCatalog {
   }
 
   toResolvedModelInfo(provider: string, model: string): LlmResolvedModelInfo {
-    const maxWin = this.#getMaxContextWindow();
+    this.#syncPolicy();
+    const policy = this.#getPolicy();
     const entries = this.#snapshot?.entries ?? [];
     const family = entries.find((e) => e.id === model);
     if (family) {
@@ -304,15 +352,6 @@ export class AgyModelCatalog {
         name: EFFORT_LABELS[slug].name,
         description: EFFORT_LABELS[slug].description,
       }));
-      const defaultRawId =
-        (family.defaultEffort ? family.effortToRawModelId.get(family.defaultEffort) : undefined) ??
-        family.standaloneRawModelId ??
-        family.id;
-      const rawWindow =
-        this.#contextWindows.get(defaultRawId) ??
-        this.#contextWindows.get(family.id) ??
-        defaultContextWindowForModel(family.id, 0);
-      const contextWindow = clampEffectiveContextWindow(rawWindow, maxWin);
       return {
         provider,
         id: family.id,
@@ -320,7 +359,7 @@ export class AgyModelCatalog {
         ...(family.description ? { description: family.description } : {}),
         inputModalities: ['text', 'image'] as const,
         systemPromptUpdate: 'in-history' as const,
-        context: { contextWindow },
+        context: { contextWindow: family.contextWindow },
         ...(efforts.length > 0
           ? {
               reasoning: {
@@ -336,8 +375,8 @@ export class AgyModelCatalog {
 
     // Raw model ID passed directly (e.g. `gemini-4-carbon-medium` in subagent config)
     const raw = this.#snapshot?.rawModels.find((m) => m.modelId === model);
+    const absolute = policy.models.find((rule) => rule.id === familyIdOf(model))?.contextWindow;
     const rawWindow = this.#contextWindows.get(model) ?? defaultContextWindowForModel(model, 0);
-    const contextWindow = clampEffectiveContextWindow(rawWindow, maxWin);
     return {
       provider,
       id: model,
@@ -345,8 +384,96 @@ export class AgyModelCatalog {
       ...(raw?.description ? { description: raw.description } : {}),
       inputModalities: ['text', 'image'] as const,
       systemPromptUpdate: 'in-history' as const,
-      context: { contextWindow },
+      context: {
+        contextWindow: absolute ?? clampEffectiveContextWindow(rawWindow, policy.maxContextWindow),
+      },
     };
+  }
+
+  /** Families DSH may pick: the `models[]` whitelist in its order, or every family when it is empty. */
+  #listedEntries(): readonly CatalogModelEntry[] {
+    const entries = this.#snapshot?.entries ?? [];
+    const { models } = this.#getPolicy();
+    if (models.length === 0) return entries;
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    return models.flatMap((rule) => {
+      const entry = byId.get(rule.id);
+      return entry ? [entry] : [];
+    });
+  }
+
+  /**
+   * A family named in `models[]` that one probe does not list stays exposed from the previous catalog
+   * (which the disk cache restored at start) with a warning; agy itself decides on `session/set_model`
+   * whether it still serves it. Never a provider error: a flapping probe must not turn the settings page red.
+   */
+  #withPinnedFamilies(
+    rawModels: readonly AcpAvailableModel[],
+    previous: CatalogSnapshot | undefined,
+  ): AcpAvailableModel[] {
+    const merged = [...rawModels];
+    const present = new Set(rawModels.map((m) => familyIdOf(m.modelId)));
+    for (const rule of this.#getPolicy().models) {
+      if (present.has(rule.id)) continue;
+      const known = previous?.entries.find((entry) => entry.id === rule.id);
+      if (!known || !previous) {
+        this.#logger?.warn(`catalog: models[] lists '${rule.id}', which agy has not advertised`);
+        continue;
+      }
+      const rawIds = new Set([known.id, ...known.effortToRawModelId.values()]);
+      merged.push(...previous.rawModels.filter((m) => rawIds.has(m.modelId)));
+      this.#logger?.warn(
+        `catalog: models[] family '${rule.id}' is missing from this agy catalog probe; kept from the previous catalog`,
+      );
+    }
+    return merged;
+  }
+
+  /** Entries under the current policy and observed windows; remembers the policy applied and warns about ignored defaults. */
+  #entriesFor(rawModels: readonly AcpAvailableModel[]): CatalogModelEntry[] {
+    const policy = this.#getPolicy();
+    this.#policySignature = JSON.stringify(policy);
+    const entries = buildCatalogEntries(rawModels, policy, this.#contextWindows);
+    for (const entry of entries) {
+      if (entry.effortToRawModelId.size === 0) continue;
+      const requested = policy.models.find((rule) => rule.id === entry.id)?.reasoning ?? policy.reasoning;
+      if (requested && !entry.effortToRawModelId.has(requested)) {
+        this.#logger?.warn(
+          `catalog: '${entry.id}' offers no '${requested}' reasoning level; its default stays '${entry.defaultEffort}'`,
+        );
+      }
+    }
+    return entries;
+  }
+
+  #rebuild(): void {
+    if (!this.#snapshot) return;
+    this.#snapshot = { ...this.#snapshot, entries: this.#entriesFor(this.#snapshot.rawModels) };
+  }
+
+  /** Apply a policy that changed since the entries were built (a volatile config edit). */
+  #syncPolicy(): void {
+    if (!this.#snapshot || JSON.stringify(this.#getPolicy()) === this.#policySignature) return;
+    this.#rebuild();
+  }
+
+  /** True when the exposed catalog or tier differs from the last announcement, which then goes out. */
+  #publish(): boolean {
+    const signature = JSON.stringify({
+      tier: this.#snapshot?.tier?.name,
+      models: this.#listedEntries().map((entry) => [
+        entry.id,
+        entry.name,
+        entry.description ?? null,
+        entry.contextWindow,
+        entry.defaultEffort ?? null,
+        ...entry.effortToRawModelId.keys(),
+      ]),
+    });
+    if (signature === this.#exposed) return false;
+    this.#exposed = signature;
+    this.#onChange?.();
+    return true;
   }
 
   #loadFromDisk(): void {
@@ -363,11 +490,7 @@ export class AgyModelCatalog {
         updatedAt: parsed.updatedAt ?? Date.now(),
         tier: parsed.tier,
         rawModels: parsed.rawModels,
-        entries: buildCatalogEntries(
-          parsed.rawModels,
-          this.#contextWindows,
-          this.#getMaxContextWindow(),
-        ),
+        entries: this.#entriesFor(parsed.rawModels),
       };
     } catch {
       // Ignore corrupt cache files

@@ -10,11 +10,13 @@ import {
 import { createSanitizedAgyEnv, hostExeMismatch } from './binary.js';
 import { redactSensitive, summarizeStderr } from './logging.js';
 import { MCP_SERVER_NAME, type McpSessionEndpoint } from './mcp-bridge.js';
+import { VERSION } from './version.js';
 import type {
   AcpAvailableModel,
   AcpPromptPart,
   AcpPromptResponse,
   AcpSubscriptionTier,
+  AcpUsageUpdate,
 } from './types.js';
 
 const MAX_NDJSON_LINE_BYTES = 32 * 1024 * 1024; // 32 MiB (avoids 256 KiB model-catalog overflow)
@@ -99,7 +101,7 @@ export interface AcpNewSessionResult {
 export interface AcpStreamCallbacks {
   onThoughtDelta?: (text: string) => void;
   onTextDelta?: (text: string) => void;
-  onUsageUpdate?: (used: number, size: number) => void;
+  onUsageUpdate?: (update: AcpUsageUpdate) => void;
 }
 
 interface JsonRpcWireMessage {
@@ -243,7 +245,7 @@ export class AcpWorkerClient {
       'initialize',
       {
         protocolVersion: 1,
-        clientInfo: { name: 'dsh-agy-native', version: '0.2.2' },
+        clientInfo: { name: 'dsh-agy-native', version: VERSION },
         clientCapabilities: {},
       },
       this.#startupTimeoutMs,
@@ -567,6 +569,7 @@ export class AcpWorkerClient {
         content?: { type?: string; text?: string };
         used?: number;
         size?: number;
+        _meta?: { antigravity?: { turnUsage?: AcpUsageUpdate['turnUsage'] } };
       };
       const kind = update.sessionUpdate;
       if (kind === 'agent_thought_chunk' && update.content?.type === 'text' && update.content.text) {
@@ -594,7 +597,13 @@ export class AcpWorkerClient {
         typeof update.used === 'number' &&
         typeof update.size === 'number'
       ) {
-        session.callbacks?.onUsageUpdate?.(update.used, update.size);
+        session.callbacks?.onUsageUpdate?.({
+          used: update.used,
+          size: update.size,
+          ...(update._meta?.antigravity?.turnUsage
+            ? { turnUsage: update._meta.antigravity.turnUsage }
+            : {}),
+        });
       }
       return;
     }

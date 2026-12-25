@@ -2,97 +2,129 @@
 
 [English](./README.md) | [安全与合规边界说明](./SECURITY.md)
 
-**面向 DeepSeek Harness (`dsh`) 的零风控原生 Antigravity ACP 模型适配器 —— 通过本机官方签名的 `agy` CLI (`agy acp --stdio`) 安全接入 Google AI Pro / Ultra 订阅。**
+**面向 DeepSeek Harness（`dsh`）的零风控原生 LLM Provider，通过本机官方 Antigravity CLI（`agy acp --stdio`）接入 Google AI Pro / Ultra 订阅。**
+
+本仓库是 [`GowayLee/dsh-agy-native`](https://github.com/GowayLee/dsh-agy-native)，即 [`weijiafu14/dsh-agy-native`](https://github.com/weijiafu14/dsh-agy-native)（MIT，上游作者保留）的 fork。本文描述 fork 的现状，它提供原生风格的 Provider 配置面（模型白名单、逐模型上下文窗口、默认思考档）、插件自持的隔离 AGY 数据目录与文件清理闭环、原样上报的终态，以及只建立在 `agy` 实测计数之上的用量上报。
 
 ![一张图看懂 DSH 与 AGY 协同原理](https://raw.githubusercontent.com/weijiafu14/dsh-agy-native/main/docs/how-one-turn-works.png)
 
----
+## 适配器负责什么
 
-## 为什么需要 `dsh-agy-native`？
+`dsh-agy-native` 在 DSH 中注册一条 `LlmAdapter` 路由，让每一次上游请求都留在用户自己安装、Google 签名的 `agy` 二进制里，通过 Agent Client Protocol 往返。适配器负责四件事。
 
-在 DeepSeek Harness 中接入 Google AI Pro / Ultra 会员额度时，以往两类方案各有痛点：
+- **目录与路由。** 它发现订阅可用的模型，把同一模型家族的各思考档归为一个家族条目，再用一次 `session/set_model` 把 DSH 的 `(model, reasoningEffort)` 映射到精确的 `agy` 原始模型 ID。
+- **会话与历史。** 每个对话持有一个 ACP 会话。重启后适配器恢复这个会话（`session/resume`，宿主不支持时退回 `session/load`），或者把 DSH 的消息历史重建进 `agy` 的 SQLite 轨迹。
+- **工具执行交接。** 适配器通过回环 MCP 桥把会话里的 DSH 工具挂成 `agy` 的原生工具，把每次工具调用交给 DSH 执行，再把结果送回。全部工具都在 DSH 的审批策略下执行，`agy` 的内置工具保持关闭。
+- **原样上报。** ACP 的每个 `stopReason`、流中断提示、上游 `429` / `403` 横幅与用量计数，都按 `agy` 产生时的样子到达 DSH。
 
-1. **第三方 OAuth 直连代理风险极高**：私自提取 OAuth Client ID 直连 `cloudcode-pa.googleapis.com` 会撞上 Google 网关的实时系统提示词指纹扫描与遥测信封校验（先返回无 `Retry-After` 的假 `429 RESOURCE_EXHAUSTED`，重试即升级为 `403 TOS_VIOLATION`「两振出局」封禁）。
-2. **简单命令行包装 (`agy -p`) 或粗糙套壳体验割裂**：`-p` 单次调用会把工具执行吞在 `agy` 内部，导致 DSH 审批策略、子代理编排以及 `dsh-context-os` 上下文系统全部失效；而懒加载 MCP 桥接又会出现 `call_mcp_tool` 套娃、2 KB 输出被强行截断、10 分钟断连失忆、历史消息改写即冷重启等严重问题。
-
-`dsh-agy-native` 从协议底层彻底解决了上述全部问题：
-
-- **死守保号红线（100% 官方二进制出网 + 零 `systemInstruction` 污染 + 首轮熔断保护）**：包内**零**第三方 OAuth 客户端凭据、**零**私自发包逻辑；所有模型流量 100% 由本机官方签名的 `agy` 二进制通过标准 ACP (`agy acp --stdio`) 发出，**绝不开启** `excludeDefaultComponents: true` 且**绝不向 `systemInstruction` 注入第三方 Agent 身份提示词**（彻底避开 Cloud Code 边缘网关针对第三方系统提示词的假 `429` 拦截）；内置上游 `429/403` **第 1 次即刻熔断器**（立刻下发 `session/cancel` 阻断 `agy` 内置 8 次重试风暴并向 DSH 抛出不可重试错误），同时自动剥离环境变量中的 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 防止误扣按量计费额度。
-- **一级原生工具直连 (`eagerMcpServers`)**：在 `127.0.0.1:0` 启动带 192-bit 随机令牌鉴权的 Streamable-HTTP MCP 反向桥，配合 `enabledTools: []` + `eagerMcpServers: ['dsh']` 关闭 `agy` 内置工具、将 DSH 工具作为一级原生工具直接挂载，彻底告别 `call_mcp_tool` 绕路与 2 KB 截断，并自动清洗 `agy` 注入的 `toolSummary` 字段以兼容严格 Schema。
-- **微批并发工具聚合**：在同一微批窗口（默认 `25ms`）内自动合并多个并发 `tools/call` 请求，一次性生成多条 `ToolCallBlock` 交由 DSH 并行执行。
-- **AGY 数据目录隔离**：`agy` 以 `--gemini-dir` 跑在 `$DSH_HOME/cache/dsh-agy-native/gemini` 下，插件对它引致 `agy` 写出的每个文件负全责——一次性会话关闭即删、其余按龄清理（`sessionRetentionDays`）、摘要库失效即删；用户自己的 `~/.gemini` 永不写入、永不清理。
-- **共享 ACP 连接**：每个对话及辅助请求各用独立的 ACP 会话和经鉴权的 MCP 端点。默认 60 分钟后回收闲置会话。冷回放用文字描述历史图片，把最后一次模型回复或工具结果之后收到的消息全部作为当前输入。
-- **全模型家族、思考档位与多模态支持**：自动发现订阅账号下的全部模型与思考等级（涵盖 `Gemini 4 Neon` 含 `xhigh`、`Gemini 4 Carbon`、`Gemini 4 Argon`、`Gemini 4 Hydrogen` 含 `xhigh`、`Gemini 3.8 Flash`、`Claude Opus 5.5`、`Claude Sonnet 5.5`、`Orchestrator` 等），原生支持 DSH 图片块 (`ImageBlock`) 直传、流式思考块 (`reasoning`) 展示与精确的 `TokenUsage` 拆分统计，且使用 32 MiB JSON-RPC 帧缓冲（无 256 KiB 模型目录溢出或 56 KiB 输入截断限制）。
-
-![dsh-agy-native 整体技术架构图](https://raw.githubusercontent.com/weijiafu14/dsh-agy-native/main/docs/architecture-overview.png)
-
----
+这四件事之外的能力都不在适配器的范围内。它不做 OAuth 抓取，不直接请求 `cloudcode-pa`，不原位修补 `agy` 轨迹，不处理原生音频，不隐式重问空回复，不提供 doctor CLI，也不开放工作池大小配置。
 
 ## 环境准备
 
-1. **Node.js** `>= 22.13.0`
-2. 已安装官方 **Antigravity CLI (`agy`)**（例如 `~/.local/bin/agy`）并完成订阅登录：
-   ```bash
-   agy login
-   ```
+1. Node.js `>= 22.13.0`，DeepSeek Harness `0.4.0-alpha.1` 或更新版本（`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-attachment`）。
+2. 已安装官方 Antigravity CLI（`agy`，例如 `~/.local/bin/agy`）并用 `agy login` 完成登录。适配器为自己拉起的进程钉住 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，原因是 CLI 的后台自升级会在常驻 ACP 宿主运行时替换二进制文件，随后每个新会话都会失败。升级由用户自己执行 `agy update`，运行中的旧宿主会在下一次请求时退役。
 
----
+## 安装
 
-## 安装与启用
-
-### 方式一：通过 npm / DSH 插件命令安装
+构建 fork，再以本地包的形式加入 profile：
 
 ```bash
-# 安装到 Web GUI Profile
-dsh plugin --profile web add -w dsh-agy-native
-
-# 或安装到 TUI / Headless CLI Profile
-dsh plugin --profile tui add -w dsh-agy-native
-dsh plugin --profile headless add -w dsh-agy-native
-```
-
-### 方式二：从本地源码构建安装
-
-```bash
-git clone https://github.com/weijiafu14/dsh-agy-native.git
+git clone https://github.com/GowayLee/dsh-agy-native.git
 cd dsh-agy-native
-npm install
+npm ci
 npm test
 npm pack
-dsh plugin --profile web add -w ./dsh-agy-native-0.2.2.tgz
+dsh plugin --profile web add -w ./dsh-agy-native-<version>.tgz
 ```
 
-安装后在 DSH 模型选择器中选择 **Antigravity (Google AI Ultra / Pro)**，即可自由切换模型（如 `Gemini 4 Carbon`、`Gemini 4 Hydrogen`）及推理档位（`Low` / `Medium` / `High` / `XHigh`）。
+插件自带的 `cordis.patch.yml` 注册了 provider 行 `agy-acp`。npm 上的 `dsh-agy-native` 发布线属于上游，fork 的改动先落在这里。
 
----
+启用后在 DSH 模型选择器里选 **Antigravity（Google AI Ultra / Pro）**，再选模型家族与思考档。
 
-## 插件配置项（支持 DSH Web 设置页热更新）
+## 配置
+
+每个字段都是 **DSH 设置页 → 插件** 里的实时设置，volatile 字段在每次请求时读取，改动无需重启即可生效。同一份配置也可以写进 profile 的 `cordis.patch.yml`，针对插件行 `agy-acp` 的补丁行会整体替换它的 `config`。
+
+```yaml
+# ~/.dsh/profiles/web/cordis.patch.yml
+- id: agy-acp
+  config:
+    # 只暴露这些家族，并按此顺序。留空（或不写）即暴露 agy 通告的全部家族。
+    models:
+      - id: gemini-4-neon
+        reasoning: xhigh        # 该家族的默认思考档
+      - id: gemini-4-helium
+        contextWindow: 200000   # 绝对窗口，绕过 maxContextWindow
+      - id: gemini-4-carbon
+    reasoning: high             # 路由级默认档，用于行内未设 reasoning 的家族
+    maxContextWindow: 500000    # 未配 contextWindow 的家族的窗口上限（0 = 不封顶）
+    sessionRetentionDays: 7     # 插件自持数据目录的按龄清理天数（0 = 关闭）
+```
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `providerId` | `"agy-acp"` | 注册到 DSH `ctx.llm` 的 Provider 路由 ID。 |
-| `providerName` | `"Antigravity (AGY ACP)"` | 显示名称（探测到订阅等级后会自动显示为 `Antigravity (Google AI Ultra)` 等）。 |
-| `agyPath` | `""` | 官方 `agy` 可执行文件路径；留空自动从 `AGY_BIN`、`~/.local/bin/agy`、`PATH` 及标准安装目录发现。 |
-| `idleMinutes` | `60` | 空闲会话 回收分钟数（设为 `0` 则常驻不回收）。 |
-| `batchWindowMs` | `25` | 并发 MCP 工具调用的微批聚合窗口（毫秒）。 |
-| `maxToolOutputBytes` | `180000` | 单次工具输出返回给 `agy` 的 UTF-8 安全字节上限（防多字节截断乱码）。 |
-| `resumeSessions` | `true` | Worker 重启后优先重新挂接已关闭的 ACP 会话（`session/resume`，宿主不支持时退回 `session/load`），失败时回退到冷重建；已有轨迹绝不被原位修改。 |
-| `sessionRetentionDays` | `7` | AGY 轨迹文件（`conversations/<id>.db*`、`brain/<id>/`、`annotations/<id>.*`、`log/acp-*.log`、`implicit/*.pb`）在插件专属数据目录（`$DSH_HOME/cache/dsh-agy-native/gemini`，经 `agy --gemini-dir` 传入）内的保留天数，`0` 关闭按龄清理。一次性会话（目录探测、`compaction` / `ephemeral` / 标题请求）与被冷重建淘汰的旧会话在关闭后立即删除；用户自己的 `~/.gemini` 永不写入、永不清理。 |
+| `providerId` | `"agy-acp"` | 注册到 `ctx.llm` 的 Provider 路由 ID。 |
+| `providerName` | `"Antigravity (AGY ACP)"` | 选择器里的显示名，探测到订阅等级后显示为 `Antigravity (Google AI Ultra)`。 |
+| `agyPath` | `""` | `agy` 的显式路径。留空时依次解析 `AGY_BIN`、`~/.local/bin/agy`、`PATH`。 |
+| `workingDirectory` | `""` | 传给 `agy acp` 的工作目录，留空则使用隔离的临时目录。 |
+| `idleMinutes` | `60` | ACP 会话闲置多少分钟后关闭，`0` 表示常驻。 |
+| `batchWindowMs` | `25` | 把并发 MCP 工具调用合并成一个 DSH 并行批次的窗口。 |
+| `startupTimeoutMs` | `30000` | `agy acp` 握手与 `session/new` 的超时。 |
+| `requestTimeoutMs` | `0` | 单回合 prompt 超时，`0` 表示交给 DSH 的取消机制。 |
+| `maxToolOutputBytes` | `0` | 单次工具输出经桥返回时的 UTF-8 安全字节上限，`0` 表示交给 DSH 处理。 |
+| `maxContextWindow` | `500000` | 向 DSH 通告的窗口上限，作用于 `models` 里没有绝对 `contextWindow` 的家族，`0` 通告原始窗口。 |
+| `reasoning` | – | 路由级默认思考档，可选 `low`、`medium`、`high`、`xhigh`。 |
+| `models` | `[]` | 行为 `{ id, contextWindow?, reasoning? }`，`id` 是目录通告的家族 ID（如 `gemini-4-neon`）。 |
+| `resumeSessions` | `true` | 重启后优先重新挂接已关闭的 ACP 会话（`session/resume`，否则 `session/load`），再考虑从历史重建。 |
+| `sessionRetentionDays` | `7` | 插件自持数据目录内轨迹文件的保留天数，`0` 关闭按龄清理。 |
 
----
+### 目录如何暴露给 DSH
 
-## 终止状态
+- **白名单与顺序。** `models` 非空时，它既是 DSH 可选的家族集合，也是选择器里的顺序。路由从不查询白名单，`resolveModel()` 与 `stream()` 对存量会话正在使用的任何模型都继续服务，并带完整的思考档元数据。DSH 自己的选择器在为会话选定模型时核对这份暴露列表，因此从 `models` 移出的家族在已选定它的会话里继续可用，新的选择则选不到它。
+- **窗口。** 行内的 `contextWindow` 原样通告，可高于也可低于 `maxContextWindow`。其余家族通告 `min(原始窗口, maxContextWindow)`，原始窗口取 `agy` 在 `usage_update.size` 里报告的大小（即使报告来自 `gemini-4-neon-xhigh` 这类非默认思考档，也记到所属家族名下），首次报告之前取模型家族的默认值。
+- **默认思考档。** 家族的默认档依次取行内 `reasoning`、路由级 `reasoning`、家族自身的默认档。配置的档位只在家族提供它时采用，因此 `dsh-llm` 见到的默认档永远在家族的档位集合之内，被忽略的档位会写进日志。
+- **钉住的家族。** `models` 点名的家族在某次 `agy` 目录探测中缺席时，它沿用上一份目录（启动时由磁盘缓存恢复）继续暴露，日志写明此事。探测抖动不会把 provider 的设置页标红，模型是否仍被服务由 `agy` 在 `session/set_model` 时决定。
+- **变更通知。** 探测或设置编辑让暴露目录发生变化（ID、顺序、窗口、默认档、订阅等级）时，适配器发出 `llm/models-updated`，已打开的模型选择器随之刷新。
 
-ACP 的每个 `stopReason` 都按原样上报给 DSH：空回复或纯空白回复是 DSH 的 `EMPTY_RESPONSE` 失败码（由 DSH 自己的重试策略在界面上可见地决定是否重试），取消的回合是 `aborted`，`refusal` 是 `CONTENT_REFUSED`，未知值一律按错误处理。适配器绝不会为了掩盖空回复而自行再次提示 `agy`，`session/prompt` 也绝不重试。
+## 隔离数据目录与清理
 
-## 工具路由与多会话隔离
+`agy` 以 `--gemini-dir $DSH_HOME/cache/dsh-agy-native/gemini` 运行，插件引致 `agy` 写出的每个文件都落在插件自持的目录里，包括轨迹（`conversations/<id>.db*`、`brain/<id>/`、`annotations/<id>.*`）、日志（`log/acp-*.log`）与隐式状态。插件自身对用户的 `~/.gemini` 不读、不写、不清理，状态目录不是隔离目录时它拒绝一切删除。
 
-当本机安装的 `agy` CLI 支持 `--process-per-session` 时，适配器会自动启用该官方 ACP 参数，使每个新建 ACP 会话独立拉取自己的 HTTP MCP 工具目录（同时同会话内的多轮对话依然复用热会话）；旧版本二进制会自动保持原有启动参数。[官方 ACP 参数参考](https://antigravity.google/docs/ide/extensions/acp/#flags)
+文件经三条路径离开这个目录。
 
-在标准 DSH 会话中，模型仅接收当前已激活（非 `deferLoading`）的 DSH 工具声明；当激活的工具集在中途变化（如 ToolSearch 或切换权限预设）时，下一轮会从历史重建 ACP 会话，使 `tools/list` 反映新工具集。当从非 Gemini 模型（DeepSeek、Claude、OpenAI）中途切入、执行 `/compact` 或会话 Fork 时，历史轮次会通过协议转换直接写入原生 `agy` SQLite 会话轨迹再经 `session/load` 加载，`session/prompt` 仅发送当轮新输入，彻底避免 `agy` 单次请求 ~192 KB 截断。在 PTC 会话中，外层调用为 `mcp_dsh_run_code`，程序内部使用已公布的 `mcp_dsh_<tool_name>` 名字；即使环境中存在同名的外部 MCP 服务器也不得调用，ACP 权限校验仅放行当前 `dsh` 桥接端已注册的工具，工具执行与审批继续完全由 DSH 接管。
+- **一次性会话**（目录探测、`compaction`、`ephemeral` 与标题请求，以及被冷重建取代的旧会话）在关闭时立即删除。
+- **按龄清理。** 每小时至多一次，最新的 `.db*` 文件早于 `sessionRetentionDays` 的会话连同它的 brain 与 annotation 文件一起删除。会话以最新的数据库文件判龄，因为 SQLite 的 WAL 模式会持续更新 `-wal` 而 `.db` 保持旧时间。
+- **摘要索引。** `conversation_summaries.db` 在一次删过会话的清理之后、或增长到剩余会话无法解释的体积时删除，删除只在没有会话、探测或 ACP 宿主活着挂在传输上时进行。
 
----
+## 会话
 
-## 开源许可证
+一个对话持有一个 ACP 会话。会话热着时，DSH 的每一步只发送新消息（工具结果、新的用户回合），上下文由 `agy` 持有。重启后适配器恢复会话（`session/resume`，无 resume 的宿主用 `session/load`）。历史前缀发生变化时（压缩、fork、从别的 provider 切换模型），适配器把 DSH 消息重建进 `agy` 的 SQLite 数据库并加载该会话。历史图片以文字重放，新图片以图片块转发。
 
-[MIT](./LICENSE)
+磁盘上的二进制被替换过的宿主继续服务它的存量会话，存量会话排空后退役，新会话开在新宿主上。
+
+## 终态与用量
+
+每个 `stopReason` 按原样上报。取消的回合是 `aborted`，`refusal` 是 `CONTENT_REFUSED`，空回复或纯空白回复是 `EMPTY_RESPONSE`（接下来由 DSH 的重试策略决定），其余未知值是 `INVALID_RESPONSE`。流里出现上游 `429` / `403` 横幅时，回合立刻取消并以不可重试的错误返回。适配器不会为了掩盖某个结果而重新提示 `agy`，也从不重试 `session/prompt`。
+
+用量上报遵循 `agy 1.6.4` 的实测节奏（2026-12 对单步与多步工具回合的抓包）。`agy` 在 `session/prompt` 的每次模型调用之后发一个 `usage_update`，其 `_meta.antigravity.turnUsage` 是整个 prompt 至今的累计值，最后的 `PromptResponse.usage` 等于最后一个累计值。适配器据此为每一帧上报它与上一帧的精确差额。一个 prompt 内的各 chunk 之和等于 `PromptResponse.usage`，最后一个 chunk 是最后一次模型调用自身的上下文水位，这正是 `dsh-token-meter` 用来锚定的值。不带 `turnUsage` 的帧（prompt 开头的窗口通告）不产生上报，整段 prompt 都没有累计值的帧时，`PromptResponse.usage` 在结束时上报一次。这里没有任何估算，既没有按时间假设的缓存，也没有字符数启发式，更没有凭空生成的 `cacheReadTokens`。
+
+在线协议上，`inputTokens` 不含 `cachedReadTokens`，`outputTokens` 已经包含 `thoughtTokens`，上报的总数是 `input + cachedRead + cachedWrite + output`。`dsh-token-ledger` 记录一条流的最后一个 usage chunk，因此多步回合在那里按末步计费，这与本次上报改动之前完全相同。
+
+ACP `initialize` 的 `clientInfo.version` 与 MCP 桥的 `serverInfo.version` 都上报本包的版本号。
+
+## 工具路由
+
+本机 CLI 支持 `--process-per-session` 时适配器启用它，使每个新建的 ACP 会话独立拉取自己的 MCP 目录，对话回合继续复用热会话（[ACP 参数参考](https://antigravity.google/docs/ide/extensions/acp/#flags)）。模型看到的是会话当前激活的 eager DSH 工具，名字形如 `mcp_dsh_<tool>`。激活的工具集在会话中途变化时，下一轮重建会话，让 `tools/list` 反映新集合。进入桥的权限只授予在该会话的桥上注册过的工具。`agy` 注入的参数字段（如 `toolSummary`）在调用到达 DSH 之前被剥掉。
+
+## 测试
+
+```bash
+npm test          # 离线：单元、fake-agy 适配器、存储、真实 Cordis + LlmRuntime 集成
+npm run test:live # 可选的真机端到端，对本机已登录的 `agy` 运行（消耗额度）
+```
+
+离线套件在临时状态目录里拉起一个假的 `agy`（`test/fixtures/fake-agy.mjs`），并把 `AGY_BIN` 钉到它上面，因此任何测试都碰不到真实二进制与 `~/.gemini`。
+
+## 许可证
+
+[MIT](./LICENSE) © weijiafu14，fork 改动 © GowayLee。

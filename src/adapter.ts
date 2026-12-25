@@ -28,7 +28,8 @@ export class AgyAcpAdapter extends LlmAdapter {
 
   constructor(opts: {
     getConfig: () => ResolvedAgyAcpConfig;
-    catalog?: AgyModelCatalog;
+    /** Catalog cache directory (`dshHomePath('cache', 'dsh-agy-native')`); in memory only when absent. */
+    cacheDir?: string;
     mcpBridge?: LoopbackMcpBridge;
     loadImage?: ImageBytesLoader;
     logger?: AgyLogger;
@@ -38,17 +39,29 @@ export class AgyAcpAdapter extends LlmAdapter {
     geminiDir?: string;
     onCatalogError?: (error: string | undefined) => void;
     onTierUpdated?: (tierName: string | undefined) => void;
+    /** The exposed catalog (ids, order, windows, default efforts, tier) changed; DSH reloads `listModels()`. */
+    onCatalogChanged?: () => void;
   }) {
     super();
     const baseConfig = opts.getConfig;
     this.#getConfig = opts.geminiDir
       ? () => ({ ...baseConfig(), geminiDir: opts.geminiDir })
       : baseConfig;
-    this.#catalog =
-      opts.catalog ??
-      new AgyModelCatalog({
-        getMaxContextWindow: () => this.#getConfig().maxContextWindow,
-      });
+    // The adapter owns the catalog so its policy always follows the live config; the cache
+    // directory is the only thing a host contributes.
+    this.#catalog = new AgyModelCatalog({
+      cacheDir: opts.cacheDir,
+      getPolicy: () => {
+        const cfg = this.#getConfig();
+        return {
+          models: cfg.models,
+          ...(cfg.reasoning ? { reasoning: cfg.reasoning } : {}),
+          maxContextWindow: cfg.maxContextWindow,
+        };
+      },
+      logger: opts.logger,
+      onChange: opts.onCatalogChanged,
+    });
     this.#lastTierName = this.#catalog.tier?.name;
     this.#mcpBridge = opts.mcpBridge ?? new LoopbackMcpBridge();
     this.#onCatalogError = opts.onCatalogError;
@@ -90,6 +103,10 @@ export class AgyAcpAdapter extends LlmAdapter {
       this.#onCatalogError?.(err instanceof Error ? err.message : String(err));
       if (!this.#catalog.snapshot) return [];
     }
+    // A volatile config edit (models[], reasoning, maxContextWindow) applies to the exposed
+    // list here; `refresh()` announces it so open selectors reload.
+    this.#catalog.refresh();
+    this.#notifyTierIfChanged();
     return this.#catalog.toLlmModelInfos(provider);
   }
 

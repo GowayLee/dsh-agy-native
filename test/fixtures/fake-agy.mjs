@@ -320,15 +320,30 @@ rl.on('line', async (line) => {
       .join('\n');
     const imagePart = prompt.find((p) => p.type === 'image');
 
-    if (!textJoined.includes('CALL_SPARSE_USAGE_LOOP')) {
+    // agy 1.6.4 cadence (measured, see docs/designs/agy-native-fork-refactor.md §7): the prompt opens
+    // with a window announcement that carries no turn usage, and after every model call a
+    // `usage_update` carries that step's own `used` plus the running `_meta.antigravity.turnUsage`
+    // total over the whole prompt. The final PromptResponse.usage equals the last running total.
+    const usageUpdate = (used, turnUsage) =>
       send({
         method: 'session/update',
         params: {
           sessionId,
-          update: { sessionUpdate: 'usage_update', used: 512, size: 1048576 },
+          update: {
+            sessionUpdate: 'usage_update',
+            used,
+            size: 1048576,
+            ...(turnUsage ? { _meta: { antigravity: { turnUsage } } } : {}),
+          },
         },
       });
+    const finishWithUsage = (usage) => {
+      usageUpdate(usage.totalTokens, usage);
+      send({ id: msg.id, result: { stopReason: 'end_turn', usage } });
+    };
+    usageUpdate(0, undefined);
 
+    if (!textJoined.includes('CALL_SPARSE_USAGE_LOOP')) {
       send({
         method: 'session/update',
         params: {
@@ -476,19 +491,13 @@ rl.on('line', async (line) => {
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n' } },
         },
       });
-      send({
-        id: msg.id,
-        result: {
-          stopReason: 'end_turn',
-          usage: {
-            inputTokens: 100,
-            outputTokens: 20,
-            cachedReadTokens: 1000,
-            cachedWriteTokens: 0,
-            thoughtTokens: 15,
-            totalTokens: 1120,
-          },
-        },
+      finishWithUsage({
+        inputTokens: 100,
+        outputTokens: 20,
+        cachedReadTokens: 1000,
+        cachedWriteTokens: 0,
+        thoughtTokens: 15,
+        totalTokens: 1120,
       });
       return;
     }
@@ -509,19 +518,13 @@ rl.on('line', async (line) => {
           },
         },
       });
-      send({
-        id: msg.id,
-        result: {
-          stopReason: 'end_turn',
-          usage: {
-            inputTokens: 500,
-            outputTokens: 300,
-            cachedReadTokens: 144_500,
-            cachedWriteTokens: 0,
-            thoughtTokens: 100,
-            totalTokens: 145_300,
-          },
-        },
+      finishWithUsage({
+        inputTokens: 500,
+        outputTokens: 300,
+        cachedReadTokens: 144_500,
+        cachedWriteTokens: 0,
+        thoughtTokens: 100,
+        totalTokens: 145_300,
       });
       return;
     }
@@ -531,6 +534,9 @@ rl.on('line', async (line) => {
       !textJoined.includes('<conversation_history>') &&
       sess.mcpServer
     ) {
+      usageUpdate(150_000, {
+        inputTokens: 9_000, outputTokens: 3_500, cachedReadTokens: 137_500, cachedWriteTokens: 0, thoughtTokens: 3_000, totalTokens: 150_000,
+      });
       const r1 = await callMcp(sess.mcpServer, 'tools/call', {
         name: 'get_left',
         arguments: { q: 'step-1' },
@@ -574,19 +580,13 @@ rl.on('line', async (line) => {
         },
       });
       sess.pendingEmptyRecovery = `Recovered(${r1.result.content[0].text})`;
-      send({
-        id: msg.id,
-        result: {
-          stopReason: 'end_turn',
-          usage: {
-            inputTokens: 10_000,
-            outputTokens: 4_236,
-            cachedReadTokens: 144_516,
-            cachedWriteTokens: 0,
-            thoughtTokens: 3_322,
-            totalTokens: 158_752,
-          },
-        },
+      finishWithUsage({
+        inputTokens: 10_000,
+        outputTokens: 4_236,
+        cachedReadTokens: 144_516,
+        cachedWriteTokens: 0,
+        thoughtTokens: 3_322,
+        totalTokens: 158_752,
       });
       return;
     }
@@ -631,6 +631,9 @@ rl.on('line', async (line) => {
       sess.mcpServer
     ) {
       // Fire 2 concurrent MCP tools/call requests within 5ms!
+      usageUpdate(1025, {
+        inputTokens: 700, outputTokens: 25, cachedReadTokens: 300, cachedWriteTokens: 0, thoughtTokens: 8, totalTokens: 1025,
+      });
       const [r1, r2] = await Promise.all([
         callMcp(sess.mcpServer, 'tools/call', {
           name: 'get_left',
@@ -646,12 +649,8 @@ rl.on('line', async (line) => {
         return;
       }
       const combined = `${r1.result.content[0].text}+${r2.result.content[0].text}`;
-      send({
-        method: 'session/update',
-        params: {
-          sessionId,
-          update: { sessionUpdate: 'usage_update', used: 938, size: 1048576 },
-        },
+      usageUpdate(425, {
+        inputTokens: 1000, outputTokens: 50, cachedReadTokens: 400, cachedWriteTokens: 0, thoughtTokens: 15, totalTokens: 1450,
       });
       send({
         method: 'session/update',
@@ -669,6 +668,9 @@ rl.on('line', async (line) => {
       sess.mcpServer
     ) {
       // Fire call 1 at 0ms and call 2 at 55ms (crossing the 20ms batchWindowMs boundary)
+      usageUpdate(1025, {
+        inputTokens: 700, outputTokens: 25, cachedReadTokens: 300, cachedWriteTokens: 0, thoughtTokens: 8, totalTokens: 1025,
+      });
       const p1 = callMcp(sess.mcpServer, 'tools/call', {
         name: 'get_left',
         arguments: { q: 'FIRST' },
@@ -701,15 +703,18 @@ rl.on('line', async (line) => {
         },
       });
     } else if (textJoined.includes('CALL_SIX_STEP_LOOP') && sess.mcpServer) {
-      // Simulate 5 sequential tool steps (~180k context each) + final step 6 (cumulative > 1M window!)
+      // 5 sequential tool steps + final step 6: every step costs the same ~180k prompt, so the
+      // running total crosses the 1M window while no single step exceeds 18% of it.
+      const stepUsage = (i) => ({
+        inputTokens: 2_000 * i,
+        outputTokens: 600 * i,
+        cachedReadTokens: 178_000 * i,
+        cachedWriteTokens: 0,
+        thoughtTokens: 200 * i,
+        totalTokens: 180_600 * i,
+      });
       for (let i = 1; i <= 5; i++) {
-        send({
-          method: 'session/update',
-          params: {
-            sessionId,
-            update: { sessionUpdate: 'usage_update', used: 180_000 + i * 2_000, size: 1048576 },
-          },
-        });
+        usageUpdate(180_600, stepUsage(i));
         const r = await callMcp(sess.mcpServer, 'tools/call', {
           name: 'get_left',
           arguments: { q: `step-${i}` },
@@ -719,13 +724,8 @@ rl.on('line', async (line) => {
           return;
         }
       }
-      send({
-        method: 'session/update',
-        params: {
-          sessionId,
-          update: { sessionUpdate: 'usage_update', used: 192_000, size: 1048576 },
-        },
-      });
+      const finalUsage = stepUsage(6);
+      usageUpdate(180_600, finalUsage);
       send({
         method: 'session/update',
         params: {
@@ -736,23 +736,11 @@ rl.on('line', async (line) => {
           },
         },
       });
-      send({
-        id: msg.id,
-        result: {
-          stopReason: 'end_turn',
-          usage: {
-            inputTokens: 19_200,
-            outputTokens: 3_600,
-            cachedReadTokens: 1_099_200,
-            cachedWriteTokens: 0,
-            thoughtTokens: 1_200,
-            totalTokens: 1_122_000,
-          },
-        },
-      });
+      send({ id: msg.id, result: { stopReason: 'end_turn', usage: finalUsage } });
       return;
     } else if (textJoined.includes('CALL_SPARSE_USAGE_LOOP') && sess.mcpServer) {
-      // Simulate 3 tool steps where `agy` omits intermediate `usage_update` frames completely!
+      // Simulate 3 tool steps where `agy` omits every `turnUsage` frame: only PromptResponse.usage is
+      // authoritative, so the adapter must report that once and estimate nothing in between.
       for (let i = 1; i <= 3; i++) {
         send({
           method: 'session/update',
@@ -832,19 +820,13 @@ rl.on('line', async (line) => {
       });
     }
 
-    send({
-      id: msg.id,
-      result: {
-        stopReason: 'end_turn',
-        usage: {
-          inputTokens: 1000,
-          outputTokens: 50,
-          cachedReadTokens: 400,
-          cachedWriteTokens: 0,
-          thoughtTokens: 15,
-          totalTokens: 1450,
-        },
-      },
+    finishWithUsage({
+      inputTokens: 1000,
+      outputTokens: 50,
+      cachedReadTokens: 400,
+      cachedWriteTokens: 0,
+      thoughtTokens: 15,
+      totalTokens: 1450,
     });
   }
 });

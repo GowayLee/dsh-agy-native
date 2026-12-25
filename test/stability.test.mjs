@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AgyAcpAdapter, AgyModelCatalog, resolveAgyAcpConfig } from '../dist/core.js';
+import { AgyAcpAdapter, resolveAgyAcpConfig } from '../dist/core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
@@ -17,9 +17,15 @@ fs.chmodSync(FAKE_AGY_PATH, 0o755);
 const SUITE_AGY_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stability-state-'));
 const ORIG_AGY_STATE_DIR = process.env.AGY_STATE_DIR;
 process.env.AGY_STATE_DIR = SUITE_AGY_STATE_DIR;
+// Safety net: an adapter constructed without an explicit path resolves AGY_BIN, so no test in this
+// file can ever spawn the real `agy` against the user's ~/.gemini.
+const ORIG_AGY_BIN = process.env.AGY_BIN;
+process.env.AGY_BIN = FAKE_AGY_PATH;
 test.after(() => {
   if (ORIG_AGY_STATE_DIR === undefined) delete process.env.AGY_STATE_DIR;
   else process.env.AGY_STATE_DIR = ORIG_AGY_STATE_DIR;
+  if (ORIG_AGY_BIN === undefined) delete process.env.AGY_BIN;
+  else process.env.AGY_BIN = ORIG_AGY_BIN;
   fs.rmSync(SUITE_AGY_STATE_DIR, { recursive: true, force: true });
 });
 
@@ -74,7 +80,7 @@ function fixture(t, { idleTtlMs, transportIdleGraceMs } = {}) {
   let stalePid;
   const adapter = new AgyAcpAdapter({
     getConfig: () => cfg,
-    catalog: new AgyModelCatalog(dir),
+    cacheDir: dir,
     logger,
     transportIdleGraceMs,
     hostStaleReasonProbe: client => (client.pid === stalePid ? 'host exe replaced on disk (test)' : undefined),

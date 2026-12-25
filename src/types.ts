@@ -2,6 +2,20 @@
 export const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'extra', 'xhigh', 'max'] as const;
 export type AgyEffortSlug = (typeof EFFORT_ORDER)[number];
 
+/** Effort levels that may be configured as a default; the other slugs stay per-request only. */
+export const REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
+export type AgyReasoningLevel = (typeof REASONING_LEVELS)[number];
+
+/** One `models[]` row: a family pinned into the exposed catalog, at this position. */
+export interface AgyModelRule {
+  /** Family ID as the catalog advertises it (for example `gemini-4-neon`). */
+  id: string;
+  /** Absolute advertised window in tokens; replaces `maxContextWindow` for this family. */
+  contextWindow?: number;
+  /** Default effort for this family; falls back to the family's own default when it lacks the level. */
+  reasoning?: AgyReasoningLevel;
+}
+
 /** Raw model entry advertised by `agy acp` in `session/new`. */
 export interface AcpAvailableModel {
   modelId: string;
@@ -64,6 +78,17 @@ export interface AcpPromptUsage {
   totalTokens?: number;
 }
 
+/**
+ * ACP `usage_update` as agy 1.6.4 sends it after every model call of a `session/prompt`:
+ * `used` is that step's own token count (prompt + output), `size` the context window, and
+ * `turnUsage` (`_meta.antigravity.turnUsage`) the running total over the whole prompt so far.
+ */
+export interface AcpUsageUpdate {
+  used: number;
+  size: number;
+  turnUsage?: AcpPromptUsage;
+}
+
 /** Final response of ACP `session/prompt`. */
 export interface AcpPromptResponse {
   stopReason?: string;
@@ -115,8 +140,6 @@ export interface AgyReplayMetadata {
   lastAnchorId?: string;
   toolsFingerprint: string;
   historyPrefixDigest?: string;
-  cachedPromptBaseline?: number;
-  baselineUpdatedAt?: number;
 }
 
 /** Resolved runtime configuration for `AgyAcpAdapter`. */
@@ -130,7 +153,12 @@ export interface ResolvedAgyAcpConfig {
   startupTimeoutMs: number;
   requestTimeoutMs: number;
   maxToolOutputBytes: number;
+  /** Cap on the advertised window of every family without an absolute `models[].contextWindow` (0 = uncapped). */
   maxContextWindow: number;
+  /** Route-level default effort for families whose `models[]` row names none. */
+  reasoning?: AgyReasoningLevel;
+  /** Families exposed to DSH, in this order; empty exposes every family agy advertises. */
+  models: readonly AgyModelRule[];
   resumeSessions: boolean;
   /** Age-based cleanup window for trajectory files in the isolated data directory (0 = off). */
   sessionRetentionDays: number;

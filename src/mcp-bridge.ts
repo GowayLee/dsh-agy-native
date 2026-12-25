@@ -7,6 +7,7 @@ import type {
   McpToolResultContentItem,
   PendingMcpToolCall,
 } from './types.js';
+import { VERSION } from './version.js';
 
 export const MCP_SERVER_NAME = 'dsh';
 const TOKEN_HEADER = 'x-dsh-mcp-token';
@@ -328,7 +329,7 @@ export class McpSessionEndpoint {
       sendResult({
         protocolVersion: requestedVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: MCP_SERVER_NAME, version: '0.2.2' },
+        serverInfo: { name: MCP_SERVER_NAME, version: VERSION },
       });
       return;
     }

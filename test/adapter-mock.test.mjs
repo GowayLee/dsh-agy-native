@@ -15,9 +15,15 @@ fs.chmodSync(FAKE_AGY_PATH, 0o755);
 const SUITE_AGY_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-suite-state-'));
 const ORIG_AGY_STATE_DIR = process.env.AGY_STATE_DIR;
 process.env.AGY_STATE_DIR = SUITE_AGY_STATE_DIR;
+// Safety net: an adapter constructed without an explicit path resolves AGY_BIN, so no test in this
+// file can ever spawn the real `agy` against the user's ~/.gemini.
+const ORIG_AGY_BIN = process.env.AGY_BIN;
+process.env.AGY_BIN = FAKE_AGY_PATH;
 test.after(() => {
   if (ORIG_AGY_STATE_DIR === undefined) delete process.env.AGY_STATE_DIR;
   else process.env.AGY_STATE_DIR = ORIG_AGY_STATE_DIR;
+  if (ORIG_AGY_BIN === undefined) delete process.env.AGY_BIN;
+  else process.env.AGY_BIN = ORIG_AGY_BIN;
   fs.rmSync(SUITE_AGY_STATE_DIR, { recursive: true, force: true });
 });
 
@@ -143,9 +149,10 @@ test('AgyAcpAdapter streams reasoning, parallel tool-calls, warm continuation, i
 
     const step1Usage = step1Chunks.find((c) => c.type === 'usage');
     const step2Usage = step2Chunks.find((c) => c.type === 'usage');
-    assert.ok(step1Usage, 'Intermediate tool step emits single-step usage from usage_update');
-    assert.ok(step2Usage, 'Final step emits reconciled remainder usage');
-    assert.equal(step1Usage.usage.totalTokens, 512);
+    assert.ok(step1Usage, 'The tool-calling step reports its own usage from the first turnUsage frame');
+    assert.ok(step2Usage, 'The answering step reports the difference to the previous running total');
+    assert.equal(step1Usage.usage.totalTokens, 1025);
+    assert.equal(step2Usage.usage.totalTokens, 425);
     assert.equal(step1Usage.usage.inputTokens + step2Usage.usage.inputTokens, 1000);
     assert.equal(step1Usage.usage.outputTokens + step2Usage.usage.outputTokens, 50);
     assert.equal((step1Usage.usage.cacheReadTokens ?? 0) + (step2Usage.usage.cacheReadTokens ?? 0), 400);
@@ -532,7 +539,7 @@ test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and m
   }
 });
 
-test('AgyAcpAdapter decomposes 6-step tool-loop usage so context occupancy stays ~18% instead of spiking to 100%', async () => {
+test('AgyAcpAdapter reports each step of a 6-step tool loop as its own usage: occupancy stays ~18% and the chunks sum to agy\'s running total', async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-usage-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
@@ -596,26 +603,27 @@ test('AgyAcpAdapter decomposes 6-step tool-loop usage so context occupancy stays
 
     assert.equal(finishKind, 'stop');
     assert.equal(stepUsages.length, 6);
-
-    // Every single step (including step 6) keeps prompt pressure ~180k-250k (< 25% of 1M), never 1.12M (100%)
-    for (const u of stepUsages) {
-      const pressure = u.inputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
-      assert.ok(pressure > 150_000 && pressure < 250_000, `Unexpected single-step pressure: ${pressure}`);
+    // Each chunk is the model call that just ended: 2,000 input + 178,000 cached read = 18% of the
+    // 1M window, never the running total (which crosses 100% at step 6).
+    for (const [i, u] of stepUsages.entries()) {
+      assert.equal(u.inputTokens, 2_000, `step ${i + 1} input`);
+      assert.equal(u.cacheReadTokens, 178_000, `step ${i + 1} cached read`);
+      assert.equal(u.outputTokens, 600, `step ${i + 1} output`);
+      assert.equal(u.reasoningTokens, 200, `step ${i + 1} thought`);
+      assert.equal(u.totalTokens, 180_600, `step ${i + 1} total`);
     }
-
-    // Total prompt tokens across all 6 steps equals ACP's exact cumulative prompt total (19,200 + 1,099,200 = 1,118,400)
-    const sumPrompt = stepUsages.reduce(
-      (acc, u) => acc + u.inputTokens + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0),
-      0,
-    );
-    assert.equal(sumPrompt, 1_118_400);
+    // Conservation: the chunks sum to the final running total agy reports in PromptResponse.usage,
+    // and the final response adds nothing on top.
+    const sum = (key) => stepUsages.reduce((acc, u) => acc + (u[key] ?? 0), 0);
+    assert.equal(sum('totalTokens'), 6 * 180_600);
+    assert.equal(sum('inputTokens') + sum('cacheReadTokens'), 12_000 + 1_068_000);
   } finally {
     await adapter.dispose();
     fs.rmSync(tmpCache, { recursive: true, force: true });
   }
 });
 
-test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and restores cachedPromptBaseline across session/load', async () => {
+test('AgyAcpAdapter reports nothing between steps when agy omits turnUsage, only the final PromptResponse.usage once, and compacts on a one-shot session', async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sparse-resume-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
@@ -637,7 +645,7 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
   ];
 
   try {
-    // Turn 1 establishes cachedPromptBaseline = 1400 (1000 input + 400 cachedRead) and persists it in ReplayEnvelope
+    // Turn 1 is a plain single-step turn: one usage chunk equal to PromptResponse.usage.
     const t1Chunks = await collectChunks(
       adapter1.stream({
         provider: 'agy-acp',
@@ -648,7 +656,10 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
       }),
     );
     const t1Finish = t1Chunks.find((c) => c.type === 'finish');
-    assert.equal(t1Finish.replayState.response.cachedPromptBaseline, 1_400);
+    const t1Usages = t1Chunks.filter((c) => c.type === 'usage');
+    assert.equal(t1Usages.length, 1);
+    assert.equal(t1Usages[0].usage.totalTokens, 1450);
+    assert.equal(t1Finish.replayState.response.cachedPromptBaseline, undefined, 'no cache baseline is persisted any more');
     const t1Blocks = t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
     history.push({
       id: 'a-res-1',
@@ -660,7 +671,7 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
     await adapter1.dispose();
   }
 
-  // Restart adapter -> Turn 2 resumes via session/load and runs a 4-step loop with ZERO intermediate usage_update frames
+  // Restart adapter -> Turn 2 resumes via session/load and runs a 4-step loop with ZERO turnUsage frames
   const adapter2 = new AgyAcpAdapter({ getConfig: () => cfg });
   try {
     history.push({
@@ -683,12 +694,15 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
           tools,
         }),
       );
-      const usageChunk = chunks.find((c) => c.type === 'usage');
-      assert.ok(usageChunk, `Expected usage chunk on sparse step ${step}`);
-      stepUsages.push(usageChunk.usage);
-
       const finish = chunks.find((c) => c.type === 'finish');
       finishKind = finish.reason.kind;
+      const stepUsageChunks = chunks.filter((c) => c.type === 'usage');
+      if (finishKind === 'tool-calls') {
+        // No authoritative data for the intermediate steps: no usage chunk is invented for them.
+        assert.equal(stepUsageChunks.length, 0, `sparse step ${step} must not report estimated usage`);
+      } else {
+        stepUsages.push(...stepUsageChunks.map((c) => c.usage));
+      }
       const blocks = chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
       history.push({
         id: `a-res-2-${step}`,
@@ -710,12 +724,9 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
     }
 
     assert.equal(finishKind, 'stop');
-    assert.equal(stepUsages.length, 4);
-    assert.equal(
-      stepUsages[0].cacheReadTokens,
-      1_400,
-      'Step 1 after session/load within TTL must restore cachedPromptBaseline=1400 instead of 0',
-    );
+    // The final PromptResponse.usage is reported exactly once, as a whole, when it arrives.
+    assert.equal(stepUsages.length, 1);
+    assert.equal(stepUsages[0].totalTokens, 25_150);
     assert.equal(stepUsages.reduce((s, u) => s + u.inputTokens, 0), 8_200);
     assert.equal(stepUsages.reduce((s, u) => s + (u.cacheReadTokens ?? 0), 0), 16_500);
     assert.equal(stepUsages.reduce((s, u) => s + u.outputTokens, 0), 450);
@@ -1370,7 +1381,7 @@ const promptCount = dir => fs.readFileSync(path.join(dir, 'rpc.log'), 'utf8').ma
 test('Wave 1: a whitespace-only final reply fails as EMPTY_RESPONSE on the same warm session with no hidden re-prompt', { timeout: 10000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-empty-final-'));
   const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, batchWindowMs: 10, workingDirectory: dir });
-  const adapter = new AgyAcpAdapter({ getConfig: () => cfg, catalog: new AgyModelCatalog(dir) });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg, cacheDir: dir });
   const tools = [
     { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
   ];
@@ -1437,7 +1448,7 @@ test('Wave 1: a failed session/resume never patches the original trajectory, say
     workingDirectory: tmpRoot,
     resumeSessions: true,
   });
-  const adapter = new AgyAcpAdapter({ getConfig: () => cfg, catalog: new AgyModelCatalog(tmpRoot), logger });
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg, cacheDir: tmpRoot, logger });
   let noDbAdapter;
   const tools = [
     { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
@@ -1523,7 +1534,7 @@ test('Wave 1: a failed session/resume never patches the original trajectory, say
 
     // Without a SQLite DB file (e.g. broken state dir), multi-turn cold rebuild must fail loudly instead of silently falling back to XML replay!
     delete process.env.AGY_STATE_DIR;
-    noDbAdapter = new AgyAcpAdapter({ getConfig: () => cfg, catalog: new AgyModelCatalog(tmpRoot) });
+    noDbAdapter = new AgyAcpAdapter({ getConfig: () => cfg, cacheDir: tmpRoot });
     await assert.rejects(
       collectChunks(noDbAdapter.stream({
         provider: 'agy-acp',

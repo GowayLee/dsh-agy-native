@@ -1,6 +1,6 @@
 import z from '@deepseek-ai/schemastery';
 import { isVolatile } from '@deepseek-ai/cosmokit';
-import type { ResolvedAgyAcpConfig } from './types.js';
+import { REASONING_LEVELS, type AgyModelRule, type AgyReasoningLevel, type ResolvedAgyAcpConfig } from './types.js';
 
 export const DEFAULT_PROVIDER_ID = 'agy-acp';
 export const DEFAULT_PROVIDER_NAME = 'Antigravity (AGY ACP)';
@@ -9,6 +9,8 @@ export const DEFAULT_PROVIDER_NAME = 'Antigravity (AGY ACP)';
  * (`thresholdRatio = 0.8` -> 400k) preempts `agy`'s silent ~500k internal `CHECKPOINT` freeze.
  */
 export const DEFAULT_MAX_CONTEXT_WINDOW = 500_000;
+
+const ReasoningLevel = z.union(REASONING_LEVELS);
 
 export const Config = z.object({
   providerId: z
@@ -71,7 +73,28 @@ export const Config = z.object({
     .max(2097152)
     .default(DEFAULT_MAX_CONTEXT_WINDOW)
     .volatile()
-    .description('Effective context window cap advertised to DSH so DSH compaction runs before `agy` hits its silent ~500k internal checkpoint (0 = uncapped raw model window).'),
+    .description('Cap on the context window advertised to DSH for every model without its own `contextWindow` in `models` (0 = uncapped raw model window).'),
+  reasoning: ReasoningLevel
+    .volatile()
+    .description('Default reasoning effort for every model family whose `models` row sets none. Families without that level keep their own default.'),
+  models: z
+    .array(
+      z.object({
+        id: z
+          .string()
+          .required()
+          .description('Model family ID as the catalog advertises it (for example gemini-4-neon).'),
+        contextWindow: z
+          .natural()
+          .max(2097152)
+          .description('Optional absolute context window in tokens for this family; replaces maxContextWindow.'),
+        reasoning: ReasoningLevel.description('Optional default reasoning effort for this family; replaces the provider-level reasoning.'),
+      }),
+    )
+    .role('table')
+    .default([])
+    .volatile()
+    .description('Model families to expose, in this order. Empty exposes every family agy advertises. Existing sessions keep running on any model.'),
   resumeSessions: z
     .boolean()
     .default(true)
@@ -122,6 +145,9 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
     Number.isFinite(rawMaxContextWindow) && rawMaxContextWindow >= 0
       ? Math.round(rawMaxContextWindow)
       : DEFAULT_MAX_CONTEXT_WINDOW;
+  const models = parseModelRules(plain.models);
+  const requestedLevel = plain.reasoning;
+  const reasoning = isReasoningLevel(requestedLevel) ? requestedLevel : undefined;
   const resumeSessions = plain.resumeSessions !== false;
   const rawRetentionDays = Number(plain.sessionRetentionDays ?? 7);
   const sessionRetentionDays = Number.isFinite(rawRetentionDays) && rawRetentionDays > 0 ? Math.floor(rawRetentionDays) : 0;
@@ -137,7 +163,32 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
     requestTimeoutMs,
     maxToolOutputBytes,
     maxContextWindow,
+    ...(reasoning ? { reasoning } : {}),
+    models,
     resumeSessions,
     sessionRetentionDays,
   };
+}
+
+function isReasoningLevel(value: unknown): value is AgyReasoningLevel {
+  return typeof value === 'string' && (REASONING_LEVELS as readonly string[]).includes(value);
+}
+
+/** `models[]` rows with a usable ID; a family listed twice is exposed once, at its first position. */
+function parseModelRules(raw: unknown): AgyModelRule[] {
+  if (!Array.isArray(raw)) return [];
+  const rules: AgyModelRule[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const { id, contextWindow, reasoning } = item as Record<string, unknown>;
+    if (typeof id !== 'string' || !id.trim()) continue;
+    if (rules.some((rule) => rule.id === id.trim())) continue;
+    const window = Number(contextWindow);
+    rules.push({
+      id: id.trim(),
+      ...(Number.isFinite(window) && window > 0 ? { contextWindow: Math.round(window) } : {}),
+      ...(isReasoningLevel(reasoning) ? { reasoning } : {}),
+    });
+  }
+  return rules;
 }

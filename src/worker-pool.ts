@@ -47,6 +47,7 @@ type TurnQueueEvent =
   | { kind: 'text'; text: string }
   /** The mailbox holds staged calls; the streaming step claims them itself. */
   | { kind: 'tool-staged' }
+  | { kind: 'usage'; usage: TokenUsage }
   | { kind: 'prompt-done'; response: AcpPromptResponse }
   | { kind: 'error'; error: Error }
   | { kind: 'aborted'; reason: Error };
@@ -96,8 +97,7 @@ async function waitForSqliteWalClear(dbPath: string, maxWaitMs = 800): Promise<v
   }
 }
 
-export function mapAcpUsageToDsh(usage?: AcpPromptUsage): TokenUsage | undefined {
-  if (!usage) return undefined;
+export function mapAcpUsageToDsh(usage: AcpPromptUsage): TokenUsage {
   const inputTokens = Math.max(0, Math.round(usage.inputTokens ?? 0));
   const rawOutput = Math.max(0, Math.round(usage.outputTokens ?? 0));
   const cacheReadTokens =
@@ -136,299 +136,39 @@ export function mapAcpUsageToDsh(usage?: AcpPromptUsage): TokenUsage | undefined
   };
 }
 
-export const IMPLICIT_CACHE_TTL_MS = 3_300_000;
-
-export interface InFlightTurnUsageState {
-  emittedInput: number;
-  emittedOutput: number;
-  emittedCacheRead: number;
-  emittedCacheWrite: number;
-  emittedReasoning: number;
-  emittedSteps: number;
-  heuristicEmittedSteps: number;
-  toolBatchCount: number;
-  pendingStepUsed?: number;
-  lastStepUsed?: number;
-  authoritativeLastStepUsed?: number;
-  finalStepObservedUsed?: number;
-  compactionDetected?: boolean;
-  estimatedPrevTotalTokens?: number;
-  pendingInputDeltaTokens?: number;
-}
-
-export function createInFlightTurnUsageState(): InFlightTurnUsageState {
-  return {
-    emittedInput: 0,
-    emittedOutput: 0,
-    emittedCacheRead: 0,
-    emittedCacheWrite: 0,
-    emittedReasoning: 0,
-    emittedSteps: 0,
-    heuristicEmittedSteps: 0,
-    toolBatchCount: 0,
-  };
-}
-
-function estimatePromptPartsTokens(parts: readonly { type: string; text?: string }[]): number {
-  let chars = 0;
-  for (const part of parts) {
-    if (part.type === 'text' && part.text) {
-      chars += part.text.length;
-    } else {
-      chars += 1024;
-    }
-  }
-  return Math.max(1, Math.ceil(chars / 4));
-}
-
 /**
- * Estimate single-step `TokenUsage` for an intermediate tool-calling step (`j < K`)
- * from ACP's real-time `usage_update.used` count (or prompt-delta fallback when omitted)
- * so DSH's context-occupancy meter reflects single-step context pressure while preserving
- * exact end-of-turn cumulative billing and cache-hit ratios.
+ * Tokens of the LLM step(s) between two cumulative agy turn-usage snapshots. agy 1.6.4 reports
+ * `usage_update._meta.antigravity.turnUsage` after every model call of one `session/prompt` as a
+ * running total over that prompt (the final `PromptResponse.usage` equals the last one), so the
+ * step's own usage is the exact difference to the previous snapshot. A bucket that went
+ * backwards (agy reset its counter) contributes nothing; nothing is ever estimated.
+ * Undefined without a `current` snapshot; a snapshot without counters maps to an all-zero usage
+ * that callers skip (`hasTokens`).
  */
-export function estimateIntermediateStepUsage(opts: {
-  stepUsedTokens: number;
-  emittedOutputChars: number;
-  emittedThoughtChars?: number;
-  cachedPromptBaseline: number;
-  authoritative?: boolean;
-}): { usage: TokenUsage; nextCachedPromptBaseline: number; compacted: boolean } {
-  const stepUsed = Math.max(0, Math.round(opts.stepUsedTokens));
-  const estOutput =
-    stepUsed === 0
-      ? 0
-      : Math.min(
-          Math.floor(stepUsed * 0.25),
-          Math.max(1, Math.ceil(Math.max(0, opts.emittedOutputChars) / 4)),
-        );
-  const thoughtChars = Math.max(0, opts.emittedThoughtChars ?? 0);
-  const totalOutChars = Math.max(1, opts.emittedOutputChars);
-  const estReasoning =
-    thoughtChars > 0 && estOutput > 0
-      ? Math.min(estOutput, Math.max(1, Math.round((estOutput * thoughtChars) / totalOutChars)))
-      : 0;
-  const stepPrompt = Math.max(0, stepUsed - estOutput);
-  const baseline = Math.max(0, Math.round(opts.cachedPromptBaseline));
-
-  // Detect mid-session / mid-turn internal `agy` `CHECKPOINT` compaction where prompt size
-  // drops sharply (>30% drop from a >=16k baseline): the compacted summary invalidates the
-  // old prefix cache on its first step and establishes `stepPrompt` as the new baseline.
-  const compacted =
-    baseline >= 16_000 && stepPrompt > 0 && stepPrompt < Math.floor(baseline * 0.7);
-  const stepCacheRead = compacted ? 0 : Math.min(stepPrompt, baseline);
-  const stepInput = stepPrompt - stepCacheRead;
-  // When `stepUsedTokens` came from an authoritative `usage_update` frame, anchor directly to
-  // `stepPrompt` so any prior heuristic overshoot cannot ratchet `#cachedPromptBaseline` upward.
-  const nextCachedPromptBaseline =
-    compacted || opts.authoritative ? stepPrompt : Math.max(baseline, stepPrompt);
-
-  return {
-    usage: {
-      inputTokens: stepInput,
-      outputTokens: estOutput,
-      totalTokens: stepPrompt + estOutput,
-      cacheReadTokens: stepCacheRead,
-      cacheWriteTokens: 0,
-      ...(opts.emittedThoughtChars !== undefined ? { reasoningTokens: estReasoning } : {}),
-    },
-    nextCachedPromptBaseline,
-    compacted,
+export function diffTurnUsage(
+  previous: AcpPromptUsage | undefined,
+  current: AcpPromptUsage | undefined,
+): TokenUsage | undefined {
+  if (!current) return undefined;
+  const gain = (key: keyof AcpPromptUsage): number | undefined => {
+    const after = current[key];
+    if (typeof after !== 'number') return undefined;
+    const before = previous?.[key];
+    return Math.max(0, Math.round(after) - (typeof before === 'number' ? Math.round(before) : 0));
   };
+  return mapAcpUsageToDsh({
+    inputTokens: gain('inputTokens'),
+    outputTokens: gain('outputTokens'),
+    cachedReadTokens: gain('cachedReadTokens'),
+    cachedWriteTokens: gain('cachedWriteTokens'),
+    thoughtTokens: gain('thoughtTokens'),
+    totalTokens: gain('totalTokens'),
+  });
 }
 
-/**
- * Reconcile ACP's cumulative `session/prompt` end-of-turn usage against intermediate
- * step usages emitted during tool loops so that:
- * 1. Across steps `1..K`, `sum(step.usage)` equals ACP's cumulative turn totals (including cache hit %);
- * 2. Final step `K` reports only step `K`'s single-step prompt size (avoiding `K × context` 100% spikes).
- */
-export function reconcileFinalStepUsage(
-  rawUsage: AcpPromptUsage | undefined,
-  turnState: InFlightTurnUsageState | undefined,
-): { usage: TokenUsage | undefined; nextCachedPromptBaseline: number } {
-  const full = mapAcpUsageToDsh(rawUsage);
-  if (!full) {
-    return { usage: undefined, nextCachedPromptBaseline: 0 };
-  }
-
-  const fullCacheRead = full.cacheReadTokens ?? 0;
-  const fullCacheWrite = full.cacheWriteTokens ?? 0;
-  const fullInput = full.inputTokens;
-  const fullOutput = full.outputTokens;
-  const fullPrompt = fullInput + fullCacheRead + fullCacheWrite;
-  const totalSteps = (turnState?.toolBatchCount ?? 0) + 1;
-
-  if (!turnState || totalSteps <= 1) {
-    // Even with zero MCP tool batches, `agy` can execute hidden internal steps (e.g., built-in
-    // `read_file` for native `<hush-audio>` or an internal `CHECKPOINT`) whose cumulative prompt
-    // totals are ~2x the true single-step context window. Anchor to ACP's live `usage_update`
-    // whenever `fullPrompt` spikes >1.35x above the observed single-step prompt.
-    const observedPrompt =
-      turnState?.finalStepObservedUsed && turnState.finalStepObservedUsed > 0
-        ? Math.max(0, Math.round(turnState.finalStepObservedUsed - fullOutput))
-        : undefined;
-    if (
-      observedPrompt !== undefined &&
-      observedPrompt >= 8_000 &&
-      fullPrompt > Math.round(observedPrompt * 1.35)
-    ) {
-      const scale = observedPrompt / fullPrompt;
-      const stepCacheRead = Math.round(fullCacheRead * scale);
-      const stepCacheWrite = Math.round(fullCacheWrite * scale);
-      const stepInput = Math.max(0, observedPrompt - stepCacheRead - stepCacheWrite);
-      return {
-        usage: {
-          ...full,
-          inputTokens: stepInput,
-          cacheReadTokens: stepCacheRead,
-          cacheWriteTokens: stepCacheWrite,
-          totalTokens: observedPrompt + fullOutput,
-        },
-        nextCachedPromptBaseline: observedPrompt,
-      };
-    }
-    return {
-      usage: full,
-      nextCachedPromptBaseline: fullPrompt,
-    };
-  }
-
-  if (turnState.emittedSteps === 0) {
-    const targetPrompt =
-      turnState.lastStepUsed && turnState.lastStepUsed > 0
-        ? Math.min(
-            fullPrompt,
-            Math.max(0, Math.round(turnState.lastStepUsed - fullOutput / totalSteps)),
-          )
-        : Math.round(fullPrompt / totalSteps);
-    const scale = fullPrompt > 0 ? targetPrompt / fullPrompt : 0;
-    const stepCacheRead = Math.round(fullCacheRead * scale);
-    const stepCacheWrite = Math.round(fullCacheWrite * scale);
-    const stepInput = Math.max(0, targetPrompt - stepCacheRead - stepCacheWrite);
-    const stepOutput = Math.round(fullOutput / totalSteps);
-    const stepReasoning =
-      typeof full.reasoningTokens === 'number'
-        ? Math.min(stepOutput, Math.round(full.reasoningTokens / totalSteps))
-        : undefined;
-    return {
-      usage: {
-        inputTokens: stepInput,
-        outputTokens: stepOutput,
-        totalTokens: targetPrompt + stepOutput,
-        cacheReadTokens: stepCacheRead,
-        cacheWriteTokens: stepCacheWrite,
-        ...(stepReasoning !== undefined ? { reasoningTokens: stepReasoning } : {}),
-      },
-      nextCachedPromptBaseline: targetPrompt,
-    };
-  }
-
-  const remOutput = Math.max(0, fullOutput - turnState.emittedOutput);
-  const finalObservedPrompt =
-    turnState.finalStepObservedUsed && turnState.finalStepObservedUsed > 0
-      ? Math.max(0, Math.round(turnState.finalStepObservedUsed - remOutput))
-      : undefined;
-
-  const emittedPrompt =
-    turnState.emittedInput + turnState.emittedCacheRead + turnState.emittedCacheWrite;
-  const missedIntermediateSteps = Math.max(0, turnState.toolBatchCount - turnState.emittedSteps);
-  let targetPrompt = Math.max(0, fullPrompt - emittedPrompt);
-  if (missedIntermediateSteps > 0) {
-    targetPrompt =
-      turnState.lastStepUsed && turnState.lastStepUsed > 0
-        ? Math.min(targetPrompt, Math.round(turnState.lastStepUsed))
-        : Math.round(targetPrompt / (missedIntermediateSteps + 1));
-  }
-  // If `agy` executed a hidden internal step during the turn (e.g., an internal `CHECKPOINT`
-  // summarization call OR a built-in `read_file` call for `<hush-audio>` that bypasses the MCP
-  // bridge), `fullPrompt - emittedPrompt` includes that hidden step's full context alongside the
-  // final step (~2x context spike). Clamp to the single-step reference when a genuine cliff or
-  // >1.35x hidden-step spike is detected, while preserving 100% exact totals on normal turns.
-  const avgEmittedStepPrompt =
-    turnState.emittedSteps > 0 ? emittedPrompt / turnState.emittedSteps : 0;
-  const referenceStepCap =
-    finalObservedPrompt !== undefined && finalObservedPrompt > 0
-      ? finalObservedPrompt
-      : turnState.authoritativeLastStepUsed && turnState.authoritativeLastStepUsed > remOutput
-        ? Math.round(turnState.authoritativeLastStepUsed - remOutput)
-        : undefined;
-  const checkpointCliff =
-    Boolean(turnState.compactionDetected) ||
-    (avgEmittedStepPrompt >= 16_000 &&
-      finalObservedPrompt !== undefined &&
-      finalObservedPrompt > 0 &&
-      finalObservedPrompt < Math.floor(avgEmittedStepPrompt * 0.7));
-  const hiddenInternalStepSpike =
-    turnState.heuristicEmittedSteps === 0 &&
-    referenceStepCap !== undefined &&
-    referenceStepCap >= 8_000 &&
-    targetPrompt > Math.round(referenceStepCap * 1.35);
-  if (
-    referenceStepCap !== undefined &&
-    referenceStepCap > 0 &&
-    ((checkpointCliff && targetPrompt > Math.round(referenceStepCap * 1.25)) ||
-      hiddenInternalStepSpike)
-  ) {
-    targetPrompt = referenceStepCap;
-  }
-
-  let remInput = Math.max(0, fullInput - turnState.emittedInput);
-  let remCacheRead = Math.max(0, fullCacheRead - turnState.emittedCacheRead);
-  let remCacheWrite = Math.max(0, fullCacheWrite - turnState.emittedCacheWrite);
-  const remPromptSum = remInput + remCacheRead + remCacheWrite;
-
-  if (remPromptSum > targetPrompt && remPromptSum > 0) {
-    const scale = targetPrompt / remPromptSum;
-    remCacheRead = Math.round(remCacheRead * scale);
-    remCacheWrite = Math.round(remCacheWrite * scale);
-    remInput = Math.max(0, targetPrompt - remCacheRead - remCacheWrite);
-  }
-
-  // Prevent final-step `pressureTokens` from collapsing to 0 when intermediate heuristic sub-steps
-  // (e.g. split tool dispatches or mid-turn checkpoint resets) already over-emitted cumulative buckets.
-  const referenceSingleStepPrompt =
-    finalObservedPrompt ??
-    (turnState.lastStepUsed && turnState.lastStepUsed > remOutput
-      ? Math.round(turnState.lastStepUsed - remOutput)
-      : 0);
-  if (
-    referenceSingleStepPrompt > 0 &&
-    remInput + remCacheRead + remCacheWrite < Math.floor(referenceSingleStepPrompt * 0.5)
-  ) {
-    const cacheReadShare = fullPrompt > 0 ? fullCacheRead / fullPrompt : 0;
-    const cacheWriteShare = fullPrompt > 0 ? fullCacheWrite / fullPrompt : 0;
-    remCacheRead = Math.round(referenceSingleStepPrompt * cacheReadShare);
-    remCacheWrite = Math.round(referenceSingleStepPrompt * cacheWriteShare);
-    remInput = Math.max(0, referenceSingleStepPrompt - remCacheRead - remCacheWrite);
-  }
-
-  const stepPrompt = remInput + remCacheRead + remCacheWrite;
-  const remReasoning =
-    typeof full.reasoningTokens === 'number'
-      ? Math.min(remOutput, Math.max(0, full.reasoningTokens - turnState.emittedReasoning))
-      : turnState.emittedSteps > 0
-        ? 0
-        : undefined;
-
-  const observedFinalPrompt =
-    finalObservedPrompt && finalObservedPrompt > 0
-      ? finalObservedPrompt
-      : turnState.lastStepUsed && turnState.lastStepUsed > remOutput
-        ? Math.max(stepPrompt, Math.round(turnState.lastStepUsed - remOutput))
-        : stepPrompt;
-
-  return {
-    usage: {
-      inputTokens: remInput,
-      outputTokens: remOutput,
-      totalTokens: stepPrompt + remOutput,
-      cacheReadTokens: remCacheRead,
-      cacheWriteTokens: remCacheWrite,
-      ...(remReasoning !== undefined ? { reasoningTokens: remReasoning } : {}),
-    },
-    nextCachedPromptBaseline: stepPrompt > 0 || fullCacheRead > 0 ? observedFinalPrompt : 0,
-  };
+/** Type guard: a mapped usage that carries any tokens at all. */
+function hasTokens(usage: TokenUsage | undefined): usage is TokenUsage {
+  return (usage?.totalTokens ?? 0) > 0;
 }
 
 /** Ask a running host why it can no longer spawn new workers; overridable so tests can simulate staleness. */
@@ -598,9 +338,9 @@ export class SessionRuntime {
   #activeRawModelId?: string;
   #lastToolsFingerprint?: string;
   #lastHistoryPrefixDigest?: string;
-  #cachedPromptBaseline = 0;
   #inFlightPrompt?: Promise<AcpPromptResponse>;
-  #inFlightTurnUsage?: InFlightTurnUsageState;
+  /** Cumulative agy turn usage already reported as per-step `usage` chunks of the running turn. */
+  #reportedTurnUsage?: AcpPromptUsage;
   /**
    * Abort listener kept armed across the gap where DSH executes the tool calls a step
    * just yielded. Without it a user abort in that gap leaves the ACP prompt and the
@@ -690,11 +430,6 @@ export class SessionRuntime {
     this.#disarmGapAbort();
     this.#pendingIdleSkipped = false;
     const now = Date.now();
-    // Cloud Code implicit prompt caches on warm ACP sessions routinely survive 15–55 minutes.
-    // Clearing at 4.5 minutes caused irreversible `uncachedInputTokens` spikes on step 1 of resumed loops.
-    if (now - this.#lastUsedAt > IMPLICIT_CACHE_TTL_MS) {
-      this.#cachedPromptBaseline = 0;
-    }
     this.#lastUsedAt = now;
 
     const cfg = this.#getConfig();
@@ -779,14 +514,15 @@ export class SessionRuntime {
       const callbacks: AcpStreamCallbacks = {
         onThoughtDelta: (text) => queue.push({ kind: 'thought', text }),
         onTextDelta: (text) => queue.push({ kind: 'text', text }),
-        onUsageUpdate: (used, size) => {
-          this.#catalog.recordContextWindow(targetRawModelId, size);
-          if (used > 0 && this.#inFlightTurnUsage) {
-            this.#inFlightTurnUsage.pendingStepUsed = used;
-            this.#inFlightTurnUsage.lastStepUsed = used;
-            this.#inFlightTurnUsage.authoritativeLastStepUsed = used;
-            this.#inFlightTurnUsage.finalStepObservedUsed = used;
-          }
+        onUsageUpdate: (update) => {
+          this.#catalog.recordContextWindow(targetRawModelId, update.size);
+          if (!update.turnUsage) return;
+          // Every agy usage_update carries the running total of this prompt; report exactly the
+          // step(s) since the previous snapshot, so chunks sum to PromptResponse.usage and the
+          // last one is the final step's own context level (what dsh-token-meter anchors on).
+          const usage = diffTurnUsage(this.#reportedTurnUsage, update.turnUsage);
+          this.#reportedTurnUsage = update.turnUsage;
+          if (hasTokens(usage)) queue.push({ kind: 'usage', usage });
         },
       };
 
@@ -815,7 +551,6 @@ export class SessionRuntime {
           targetRawModelId = this.#activeRawModelId;
           client.setStreamCallbacks(this.#activeAcpSessionId!, callbacks);
           this.#attachPromptCompletion(this.#inFlightPrompt, queue);
-          let resolvedChars = 0;
           for (const res of syncPlan.resolutions) {
             const content = await buildMcpToolResultContent({
               content: res.content,
@@ -831,42 +566,12 @@ export class SessionRuntime {
               );
               continue;
             }
-            for (const item of content) {
-              resolvedChars += item.type === 'text' ? item.text.length : 1024;
-            }
-          }
-          if (this.#inFlightTurnUsage) {
-            this.#inFlightTurnUsage.pendingInputDeltaTokens = Math.max(
-              1,
-              Math.ceil(resolvedChars / 4),
-            );
           }
         } else {
           const routingBridgeToolNames =
             options.purpose !== undefined && !endpoint.hasTools
               ? undefined
               : endpoint.bridgeToolNames;
-
-          let latestAnchorMeta: AgyReplayMetadata | undefined;
-          for (let i = options.messages.length - 1; i >= 0; i--) {
-            const candidate = extractReplayMetadata(options.messages[i]!);
-            if (candidate) {
-              latestAnchorMeta = candidate;
-              break;
-            }
-          }
-          const restoreBaselineFromAnchor = (acpSessionId: string) => {
-            if (
-              this.#cachedPromptBaseline === 0 &&
-              latestAnchorMeta?.acpSessionId === acpSessionId &&
-              typeof latestAnchorMeta.cachedPromptBaseline === 'number' &&
-              latestAnchorMeta.cachedPromptBaseline > 0 &&
-              typeof latestAnchorMeta.baselineUpdatedAt === 'number' &&
-              now - latestAnchorMeta.baselineUpdatedAt <= IMPLICIT_CACHE_TTL_MS
-            ) {
-              this.#cachedPromptBaseline = latestAnchorMeta.cachedPromptBaseline;
-            }
-          };
 
           let promptParts: AcpPromptPart[] | undefined;
           const incremental = this.#activeAcpSessionId && (
@@ -885,7 +590,6 @@ export class SessionRuntime {
           }
           targetRawModelId = await this.#selectModel(client, options, cfg, fresh);
           if (incremental) {
-            restoreBaselineFromAnchor(this.#activeAcpSessionId!);
             promptParts = await buildIncrementalPromptParts({
               tailMessages: syncPlan.tailMessages,
               priorSystemPrompt: syncPlan.priorSystemPrompt,
@@ -966,10 +670,7 @@ export class SessionRuntime {
             }
           }
 
-          const turnUsage = createInFlightTurnUsageState();
-          turnUsage.estimatedPrevTotalTokens = this.#cachedPromptBaseline;
-          turnUsage.pendingInputDeltaTokens = estimatePromptPartsTokens(promptParts);
-          this.#inFlightTurnUsage = turnUsage;
+          this.#reportedTurnUsage = undefined;
           if (options.signal?.aborted) throw options.signal.reason;
           client.setStreamCallbacks(this.#activeAcpSessionId!, callbacks);
           const promptPromise = client.prompt(
@@ -1031,12 +732,6 @@ export class SessionRuntime {
             syncedMessageCount: options.messages.length + 1,
             toolsFingerprint: toolsFp,
             historyPrefixDigest,
-            ...(this.#cachedPromptBaseline > 0
-              ? {
-                  cachedPromptBaseline: this.#cachedPromptBaseline,
-                  baselineUpdatedAt: Date.now(),
-                }
-              : {}),
           };
           if (options.purpose === undefined) {
             this.#lastToolsFingerprint = toolsFp;
@@ -1136,61 +831,6 @@ export class SessionRuntime {
             }
             pendingLeadingWhitespace = '';
 
-            const turnUsage = this.#inFlightTurnUsage;
-            if (turnUsage) {
-              turnUsage.toolBatchCount += 1;
-              const estOutTokens = Math.max(1, Math.ceil(stepOutputChars / 4));
-              const fallbackStepUsed =
-                (turnUsage.estimatedPrevTotalTokens ?? this.#cachedPromptBaseline) +
-                (turnUsage.pendingInputDeltaTokens ?? 1) +
-                estOutTokens;
-              const hasAuthoritativeUsed =
-                turnUsage.pendingStepUsed !== undefined && turnUsage.pendingStepUsed > 0;
-              const stepUsed = hasAuthoritativeUsed
-                ? turnUsage.pendingStepUsed!
-                : fallbackStepUsed;
-              turnUsage.pendingStepUsed = undefined;
-              turnUsage.finalStepObservedUsed = undefined;
-              turnUsage.pendingInputDeltaTokens = 0;
-
-              if (stepUsed > 0) {
-                const { usage: stepUsage, nextCachedPromptBaseline, compacted } =
-                  estimateIntermediateStepUsage({
-                    stepUsedTokens: stepUsed,
-                    emittedOutputChars: stepOutputChars,
-                    emittedThoughtChars: stepThoughtChars,
-                    cachedPromptBaseline: this.#cachedPromptBaseline,
-                    authoritative: hasAuthoritativeUsed,
-                  });
-                if (compacted) {
-                  turnUsage.compactionDetected = true;
-                }
-                this.#cachedPromptBaseline = nextCachedPromptBaseline;
-                const stepPromptTokens =
-                  stepUsage.inputTokens +
-                  (stepUsage.cacheReadTokens ?? 0) +
-                  (stepUsage.cacheWriteTokens ?? 0);
-                const visibleOutTokens = Math.max(
-                  0,
-                  stepUsage.outputTokens - (stepUsage.reasoningTokens ?? 0),
-                );
-                // Reasoning (`thought`) tokens are not re-injected verbatim as raw prompt text
-                // on subsequent steps; exclude them so fallback steps never drift upward.
-                turnUsage.estimatedPrevTotalTokens = stepPromptTokens + visibleOutTokens;
-                turnUsage.lastStepUsed = stepUsed;
-                turnUsage.emittedInput += stepUsage.inputTokens;
-                turnUsage.emittedOutput += stepUsage.outputTokens;
-                turnUsage.emittedCacheRead += stepUsage.cacheReadTokens ?? 0;
-                turnUsage.emittedCacheWrite += stepUsage.cacheWriteTokens ?? 0;
-                turnUsage.emittedReasoning += stepUsage.reasoningTokens ?? 0;
-                turnUsage.emittedSteps += 1;
-                if (!hasAuthoritativeUsed) {
-                  turnUsage.heuristicEmittedSteps += 1;
-                }
-                yield { type: 'usage', usage: stepUsage };
-              }
-            }
-
             delivered = true;
             yield {
               type: 'finish',
@@ -1201,21 +841,21 @@ export class SessionRuntime {
             break;
           }
 
+          if (ev.kind === 'usage') {
+            yield { type: 'usage', usage: ev.usage };
+            continue;
+          }
+
           if (ev.kind === 'prompt-done') {
-            const turnUsage = this.#inFlightTurnUsage;
-            this.#inFlightTurnUsage = undefined;
-            this.#inFlightPrompt = undefined;
             const closed = closeOpenBlock();
             if (closed) yield closed;
 
-            const { usage, nextCachedPromptBaseline } = reconcileFinalStepUsage(
-              ev.response.usage,
-              turnUsage,
-            );
-            if (usage) {
-              this.#cachedPromptBaseline = nextCachedPromptBaseline;
-              yield { type: 'usage', usage };
-            }
+            // Normally nothing is left: the last usage_update already carried this total. A prompt
+            // whose updates carried no turnUsage reports PromptResponse.usage once, here.
+            const remainder = diffTurnUsage(this.#reportedTurnUsage, ev.response.usage);
+            this.#reportedTurnUsage = undefined;
+            this.#inFlightPrompt = undefined;
+            if (hasTokens(remainder)) yield { type: 'usage', usage: remainder };
 
             // Report the terminal outcome exactly as agy produced it. Nothing here retries or
             // hides: an empty reply is DSH's `EMPTY_RESPONSE` (its retry policy decides what
@@ -1258,7 +898,6 @@ export class SessionRuntime {
           }
 
           if (ev.kind === 'aborted') {
-            this.#inFlightTurnUsage = undefined;
             // Preserve #inFlightPrompt so finally -> #abortInFlightTurn() awaits the cancelled
             // session/prompt flush before closing the session and releasing SQLite locks.
             queue.close();
@@ -1266,7 +905,6 @@ export class SessionRuntime {
           }
 
           if (ev.kind === 'error') {
-            this.#inFlightTurnUsage = undefined;
             this.#inFlightPrompt = undefined;
             queue.close();
             throw ev.error;
@@ -1306,7 +944,6 @@ export class SessionRuntime {
     this.#clearIdleTimer();
     this.#endpoint?.dispose();
     this.#endpoint = undefined;
-    this.#inFlightTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
     this.#disarmGapAbort();
     const sessionId = this.#activeAcpSessionId;
@@ -1346,7 +983,6 @@ export class SessionRuntime {
     this.#endpoint = undefined;
     this.#clearActiveSessionState();
     this.#inFlightPrompt = undefined;
-    this.#inFlightTurnUsage = undefined;
     this.#client = client;
     this.#transport.bind(this, client);
   }
@@ -1510,7 +1146,6 @@ export class SessionRuntime {
       targetEndpoint?.cancelAllPending('Turn superseded');
     }
     if (this.#activeAcpSessionId !== targetSessionId || this.#client !== targetClient) return;
-    this.#inFlightTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
     if (closeExistingSession || !settledInTime) {
       if (targetSessionId && targetClient?.alive) {
@@ -1567,7 +1202,6 @@ export class SessionRuntime {
     this.#activeRawModelId = undefined;
     this.#lastToolsFingerprint = undefined;
     this.#lastHistoryPrefixDigest = undefined;
-    this.#cachedPromptBaseline = 0;
   }
 
   #attachPromptCompletion(
