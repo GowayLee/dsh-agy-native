@@ -108,7 +108,7 @@ dsh plugin --profile web add -w ./dsh-agy-native-<version>.tgz
 
 用量上报遵循 `agy 1.6.4` 的实测节奏（2026-12 对单步与多步工具回合的抓包）。`agy` 在 `session/prompt` 的每次模型调用之后发一个 `usage_update`，其 `_meta.antigravity.turnUsage` 是整个 prompt 至今的累计值，最后的 `PromptResponse.usage` 等于最后一个累计值。适配器据此为每一帧上报它与上一帧的精确差额。一个 prompt 内的各 chunk 之和等于 `PromptResponse.usage`，最后一个 chunk 是最后一次模型调用自身的上下文水位，这正是 `dsh-token-meter` 用来锚定的值。不带 `turnUsage` 的帧（prompt 开头的窗口通告）不产生上报，整段 prompt 都没有累计值的帧时，`PromptResponse.usage` 在结束时上报一次。这里没有任何估算，既没有按时间假设的缓存，也没有字符数启发式，更没有凭空生成的 `cacheReadTokens`。
 
-在线协议上，`inputTokens` 不含 `cachedReadTokens`，`outputTokens` 已经包含 `thoughtTokens`，上报的总数是 `input + cachedRead + cachedWrite + output`。`dsh-token-ledger` 记录一条流的最后一个 usage chunk，因此多步回合在那里按末步计费，这与本次上报改动之前完全相同。
+在线协议上，`inputTokens` 不含 `cachedReadTokens`，`outputTokens` 已经包含 `thoughtTokens`，上报的总数是 `input + cachedRead + cachedWrite + output`。DSH 的每一步都是一次独立的 `stream()`，以 `finish(tool-calls)` 结束并落下自己的 assistant 消息，而 `agy` 对某一步的权威帧在该步的工具调用发出之前就到了，因此第 k 步的用量落在第 k 条流里。`dsh-token-ledger` 据此把每一步记为独立条目，一个回合的条目之和精确等于 `PromptResponse.usage`，`dsh-token-meter` 则锚定末步真实的单步水位。
 
 ACP `initialize` 的 `clientInfo.version` 与 MCP 桥的 `serverInfo.version` 都上报本包的版本号。
 

@@ -112,6 +112,14 @@ test('models[] is a whitelist and an order table for listModels(); empty exposes
   assert.equal(live.refresh(), false, 'an unchanged catalog is not announced again');
   assert.equal(changes, 2);
 
+  // Routing re-reads the policy too: a hot default-level edit applies to the next raw-ID decision.
+  let routingPolicy = POLICY({ models: [{ id: 'gemini-4-neon', reasoning: 'xhigh' }] });
+  const hot = new AgyModelCatalog({ getPolicy: () => routingPolicy });
+  hot.update(RAW_CATALOG);
+  assert.equal(hot.resolveRawModelId('gemini-4-neon'), 'gemini-4-neon-xhigh');
+  routingPolicy = POLICY({ models: [{ id: 'gemini-4-neon', reasoning: 'low' }] });
+  assert.equal(hot.resolveRawModelId('gemini-4-neon'), 'gemini-4-neon-low');
+
   // Rows need a usable ID; a family listed twice is exposed once at its first position; junk fields are dropped.
   assert.deepEqual(
     resolveAgyAcpConfig({
@@ -165,10 +173,14 @@ test('default reasoning: models[].reasoning beats the route level, which beats t
   assert.equal(defaultEffortOf(catalog, 'gemini-4-neon'), 'xhigh', 'the row wins over the route level');
   assert.equal(defaultEffortOf(catalog, 'gemini-helium'), 'medium', 'helium has no xhigh (nor low): its own default');
   assert.equal(defaultEffortOf(catalog, 'gemini-4-carbon'), 'medium', 'carbon has no low: its own default');
+  const heliumWarns = () => logs.filter(([, msg]) => msg === "catalog: 'gemini-helium' offers no 'xhigh' reasoning level; its default stays 'medium'").length;
+  assert.equal(heliumWarns(), 1, "the row's ignored level is explained");
   assert.ok(
-    logs.some(([level, msg]) => level === 'warn' && msg === "catalog: 'gemini-helium' offers no 'xhigh' reasoning level; its default stays 'medium'"),
-    'the ignored level is explained once per rebuild',
+    !logs.some(([, msg]) => msg.includes("'gemini-4-carbon' offers no 'low'")),
+    'a route-level level a family lacks falls back silently',
   );
+  catalog.update(RAW_CATALOG);
+  assert.equal(heliumWarns(), 1, 'the same ignored level is not re-logged on every probe');
 
   const routed = new AgyModelCatalog({ getPolicy: () => POLICY({ reasoning: 'high' }) });
   routed.update(RAW_CATALOG);
@@ -247,6 +259,52 @@ test('a whitelisted family missing from one probe stays listed from the previous
   }
 });
 
+test('a whitelisted family that shrinks to one reasoning level in a probe keeps its family ID and every level from the previous catalog', async (t) => {
+  const work = fakeWorkingDir(t);
+  const { logs, logger } = capturingLogger();
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    workingDirectory: work.dir,
+    models: [{ id: 'gemini-4-carbon' }, { id: 'gemini-4-neon' }],
+  });
+  const catalogErrors = [];
+  const adapter = new AgyAcpAdapter({ getConfig: () => cfg, cacheDir: work.dir, logger, onCatalogError: (error) => catalogErrors.push(error) });
+  try {
+    assert.deepEqual(ids(await adapter.listModels('agy-acp')), ['gemini-4-carbon', 'gemini-4-neon']);
+    // The next probe lists carbon as a single variant and drops neon entirely.
+    work.writeCatalog([{ modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' }]);
+    const chunks = await collect(adapter.stream({
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      reasoningEffort: 'high',
+      messages: [user('hello')],
+      tools: [],
+    }));
+    assert.equal(finishOf(chunks).reason.kind, 'stop', 'the level the probe omitted still routes');
+    assert.deepEqual(ids(await adapter.listModels('agy-acp')), ['gemini-4-carbon', 'gemini-4-neon']);
+    assert.deepEqual(
+      adapter.catalog.toResolvedModelInfo('agy-acp', 'gemini-4-carbon').reasoning.efforts.map((e) => e.id),
+      ['medium', 'high'],
+      'the family did not collapse into a standalone single-variant model',
+    );
+    assert.ok(
+      logs.some(([, msg]) => msg === "catalog: models[] family 'gemini-4-carbon' came back with fewer reasoning levels in this agy catalog probe; kept from the previous catalog: gemini-4-carbon-high"),
+    );
+    assert.ok(
+      logs.some(([, msg]) => msg === "catalog: models[] family 'gemini-4-neon' is missing from this agy catalog probe; kept from the previous catalog"),
+    );
+    assert.deepEqual(catalogErrors.filter(Boolean), []);
+    // The complete family, not the shrunken probe, is what the disk cache keeps.
+    const cached = JSON.parse(fs.readFileSync(path.join(work.dir, 'dsh-agy-native-catalog.json'), 'utf8'));
+    assert.deepEqual(
+      cached.rawModels.map((m) => m.modelId).filter((id) => id.startsWith('gemini-4-carbon')),
+      ['gemini-4-carbon-medium', 'gemini-4-carbon-high'],
+    );
+  } finally {
+    await adapter.dispose();
+  }
+});
+
 test('resolveModel() and stream() keep serving a model the whitelist hides', async (t) => {
   const work = fakeWorkingDir(t);
   const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, workingDirectory: work.dir, models: [{ id: 'gemini-helium' }] });
@@ -284,6 +342,8 @@ test('recordContextWindow of a non-default effort variant writes the family wind
   catalog.recordContextWindow('gemini-4-neon-xhigh', 900_000);
   assert.equal(windowOf(catalog, 'gemini-4-neon'), 900_000, 'the family sees the window its xhigh variant reported');
   assert.equal(windowOf(catalog, 'gemini-4-carbon'), 1_048_576, 'other families are untouched');
+  catalog.recordContextWindow('gemini-4-neon-high', 800_000);
+  assert.equal(windowOf(catalog, 'gemini-4-neon-low'), 800_000, 'a raw-ID route takes the window another variant of its family reported');
   cap = 500_000;
   assert.equal(windowOf(catalog, 'gemini-4-neon'), 500_000);
 });

@@ -234,6 +234,8 @@ export class AgyModelCatalog {
   #policySignature?: string;
   /** Exposed catalog (listed entries and tier) announced last. */
   #exposed?: string;
+  /** `family:level` pairs already reported as ignored, so one misconfigured row warns once per process. */
+  readonly #warnedDefaultEfforts = new Set<string>();
 
   constructor(opts?: string | AgyModelCatalogOptions) {
     const cacheDir = typeof opts === 'string' ? opts : opts?.cacheDir;
@@ -308,6 +310,7 @@ export class AgyModelCatalog {
    * Accepts both grouped family IDs (`gemini-4-carbon` + `high`) and raw IDs (`gemini-4-carbon-high`).
    */
   resolveRawModelId(model: string, reasoningEffort?: string): string {
+    this.#syncPolicy();
     const entries = this.#snapshot?.entries ?? [];
     const family = entries.find((e) => e.id === model);
     if (family) {
@@ -376,7 +379,10 @@ export class AgyModelCatalog {
     // Raw model ID passed directly (e.g. `gemini-4-carbon-medium` in subagent config)
     const raw = this.#snapshot?.rawModels.find((m) => m.modelId === model);
     const absolute = policy.models.find((rule) => rule.id === familyIdOf(model))?.contextWindow;
-    const rawWindow = this.#contextWindows.get(model) ?? defaultContextWindowForModel(model, 0);
+    const rawWindow =
+      this.#contextWindows.get(model) ??
+      this.#contextWindows.get(familyIdOf(model)) ??
+      defaultContextWindowForModel(model, 0);
     return {
       provider,
       id: model,
@@ -403,41 +409,54 @@ export class AgyModelCatalog {
   }
 
   /**
-   * A family named in `models[]` that one probe does not list stays exposed from the previous catalog
-   * (which the disk cache restored at start) with a warning; agy itself decides on `session/set_model`
-   * whether it still serves it. Never a provider error: a flapping probe must not turn the settings page red.
+   * A family named in `models[]` whose probe came back incomplete stays whole: every raw model of that
+   * family the previous catalog (restored from the disk cache at start) knows and this probe lacks is
+   * merged back by model ID, whether the whole family is missing or it shrank to a single reasoning
+   * level (which would otherwise collapse the family into a standalone model). agy itself decides on
+   * `session/set_model` whether it still serves a level. Never a provider error: a flapping probe
+   * must not turn the settings page red.
    */
   #withPinnedFamilies(
     rawModels: readonly AcpAvailableModel[],
     previous: CatalogSnapshot | undefined,
   ): AcpAvailableModel[] {
     const merged = [...rawModels];
-    const present = new Set(rawModels.map((m) => familyIdOf(m.modelId)));
+    const advertised = new Set(rawModels.map((m) => m.modelId));
     for (const rule of this.#getPolicy().models) {
-      if (present.has(rule.id)) continue;
+      const familyPresent = rawModels.some((m) => familyIdOf(m.modelId) === rule.id);
       const known = previous?.entries.find((entry) => entry.id === rule.id);
       if (!known || !previous) {
-        this.#logger?.warn(`catalog: models[] lists '${rule.id}', which agy has not advertised`);
+        if (!familyPresent) {
+          this.#logger?.warn(`catalog: models[] lists '${rule.id}', which agy has not advertised`);
+        }
         continue;
       }
       const rawIds = new Set([known.id, ...known.effortToRawModelId.values()]);
-      merged.push(...previous.rawModels.filter((m) => rawIds.has(m.modelId)));
+      const missing = previous.rawModels.filter((m) => rawIds.has(m.modelId) && !advertised.has(m.modelId));
+      if (missing.length === 0) continue;
+      merged.push(...missing);
       this.#logger?.warn(
-        `catalog: models[] family '${rule.id}' is missing from this agy catalog probe; kept from the previous catalog`,
+        familyPresent
+          ? `catalog: models[] family '${rule.id}' came back with fewer reasoning levels in this agy catalog probe; kept from the previous catalog: ${missing.map((m) => m.modelId).join(', ')}`
+          : `catalog: models[] family '${rule.id}' is missing from this agy catalog probe; kept from the previous catalog`,
       );
     }
     return merged;
   }
 
-  /** Entries under the current policy and observed windows; remembers the policy applied and warns about ignored defaults. */
+  /** Entries under the current policy and observed windows; remembers the policy applied and warns once per ignored row default. */
   #entriesFor(rawModels: readonly AcpAvailableModel[]): CatalogModelEntry[] {
     const policy = this.#getPolicy();
     this.#policySignature = JSON.stringify(policy);
     const entries = buildCatalogEntries(rawModels, policy, this.#contextWindows);
     for (const entry of entries) {
       if (entry.effortToRawModelId.size === 0) continue;
-      const requested = policy.models.find((rule) => rule.id === entry.id)?.reasoning ?? policy.reasoning;
-      if (requested && !entry.effortToRawModelId.has(requested)) {
+      // Only a `models[]` row's explicit level is worth a warning; the route-level `reasoning` is a
+      // general preference that families without the level simply ignore.
+      const requested = policy.models.find((rule) => rule.id === entry.id)?.reasoning;
+      const warnKey = `${entry.id}:${requested}`;
+      if (requested && !entry.effortToRawModelId.has(requested) && !this.#warnedDefaultEfforts.has(warnKey)) {
+        this.#warnedDefaultEfforts.add(warnKey);
         this.#logger?.warn(
           `catalog: '${entry.id}' offers no '${requested}' reasoning level; its default stays '${entry.defaultEffort}'`,
         );

@@ -696,8 +696,6 @@ export class SessionRuntime {
 
         // Stream events out as DSH StreamChunks
         let nextBlockIndex = 0;
-        let stepOutputChars = 0;
-        let stepThoughtChars = 0;
         let hasVisibleText = false;
         let pendingLeadingWhitespace = '';
         let openBlock:
@@ -749,7 +747,6 @@ export class SessionRuntime {
           for (const call of calls) {
             const idx = nextBlockIndex++;
             const callId = ToolCallId(call.toolCallId);
-            stepOutputChars += call.toolName.length + call.argumentsJson.length;
             yield { type: 'block-start', index: idx, blockType: 'tool-call' };
             yield {
               type: 'tool-call-delta',
@@ -786,8 +783,6 @@ export class SessionRuntime {
               yield { type: 'block-start', index: openBlock.index, blockType: 'reasoning' };
             }
             openBlock.text += ev.text;
-            stepOutputChars += ev.text.length;
-            stepThoughtChars += ev.text.length;
             yield { type: 'reasoning-delta', index: openBlock.index, text: ev.text };
             continue;
           }
@@ -813,7 +808,6 @@ export class SessionRuntime {
               yield { type: 'block-start', index: openBlock.index, blockType: 'text' };
             }
             openBlock.text += textChunk;
-            stepOutputChars += textChunk.length;
             yield { type: 'text-delta', index: openBlock.index, text: textChunk };
             continue;
           }
@@ -905,6 +899,7 @@ export class SessionRuntime {
           }
 
           if (ev.kind === 'error') {
+            this.#reportedTurnUsage = undefined;
             this.#inFlightPrompt = undefined;
             queue.close();
             throw ev.error;
@@ -944,6 +939,7 @@ export class SessionRuntime {
     this.#clearIdleTimer();
     this.#endpoint?.dispose();
     this.#endpoint = undefined;
+    this.#reportedTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
     this.#disarmGapAbort();
     const sessionId = this.#activeAcpSessionId;
@@ -982,6 +978,7 @@ export class SessionRuntime {
     this.#endpoint?.dispose();
     this.#endpoint = undefined;
     this.#clearActiveSessionState();
+    this.#reportedTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
     this.#client = client;
     this.#transport.bind(this, client);
@@ -1146,6 +1143,7 @@ export class SessionRuntime {
       targetEndpoint?.cancelAllPending('Turn superseded');
     }
     if (this.#activeAcpSessionId !== targetSessionId || this.#client !== targetClient) return;
+    this.#reportedTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
     if (closeExistingSession || !settledInTime) {
       if (targetSessionId && targetClient?.alive) {

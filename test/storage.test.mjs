@@ -346,16 +346,18 @@ test('host idle exit awaits the age sweep before the summaries check, so a swept
   const [expiredDb] = seedSessionFiles(f.stateDir, 'leftover', { ageDays: 8 });
   clockOffsetMs = 2 * 60 * 60_000;
 
-  // Slot idle (100ms) → host exit (80ms) → age sweep → summaries check sees the sweep's count.
-  await waitFor(() => !fs.existsSync(summaries));
+  // Slot idle (100ms) → host exit (80ms) → age sweep → summaries check sees the sweep's count. The
+  // summaries removal logs only after its companion files are gone, so wait for the log line rather
+  // than for the main file, which disappears a few syscalls earlier.
+  const logIndex = (pattern) => f.logs.findIndex(([, msg]) => pattern.test(msg));
+  await waitFor(() => logIndex(/removed conversation_summaries\.db/) >= 0);
+  assert.equal(fs.existsSync(summaries), false);
   assert.equal(fs.existsSync(expiredDb), false);
   assert.ok(fs.existsSync(path.join(f.stateDir, 'conversations', `${warmSessionId}.db`)), 'the warm session is untouched');
-  const logIndex = (pattern) => f.logs.findIndex(([, msg]) => pattern.test(msg));
   assert.ok(
     logIndex(/age sweep \(7d\) removed 4 item\(s\)/) < logIndex(/removed conversation_summaries\.db \(stale after session cleanup\)/),
     `sweep before summaries removal; log order was:\n${f.logs.map(([level, msg]) => `${level} ${msg}`).join('\n')}`,
   );
-  assert.ok(logIndex(/removed conversation_summaries\.db/) >= 0);
 });
 
 test('host idle exit never deletes the summaries index under a session or host that is already up', { timeout: 20000 }, async t => {
