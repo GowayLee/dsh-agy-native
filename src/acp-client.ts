@@ -84,6 +84,8 @@ export interface AcpAgentCapabilitiesSummary {
   protocolVersion: number;
   image: boolean;
   loadSession: boolean;
+  /** `session/resume` is available: zero-replay recovery that still accepts `mcpServers`. */
+  resumeSession: boolean;
   systemPromptAppend: boolean;
 }
 
@@ -141,6 +143,8 @@ export class AcpWorkerClient {
     cwd?: string;
     startupTimeoutMs: number;
     extraArgs?: readonly string[];
+    /** Plugin-owned data root (`--gemini-dir`); `agy` then never writes under `~/.gemini`. */
+    geminiDir?: string;
   }) {
     this.#agyPath = opts.agyPath;
     if (opts.cwd) {
@@ -150,7 +154,10 @@ export class AcpWorkerClient {
       this.#cwd = this.#tempCwd;
     }
     this.#startupTimeoutMs = opts.startupTimeoutMs;
-    this.#extraArgs = opts.extraArgs ?? [];
+    this.#extraArgs = [
+      ...(opts.geminiDir ? ['--gemini-dir', path.resolve(opts.geminiDir)] : []),
+      ...(opts.extraArgs ?? []),
+    ];
   }
 
   get alive(): boolean {
@@ -261,6 +268,7 @@ export class AcpWorkerClient {
       protocolVersion: initResult?.protocolVersion ?? 1,
       image: Boolean(promptCaps.image),
       loadSession: Boolean(caps.loadSession || caps.load_session || sessionCaps.load),
+      resumeSession: Boolean(sessionCaps.resume),
       systemPromptAppend: Boolean(sysPromptCap.append),
     };
     return this.#capabilities;
@@ -316,14 +324,35 @@ export class AcpWorkerClient {
   }
 
   /**
-   * Resume a persisted ACP session (`session/load`) while suppressing historical update replay
-   * and keeping Antigravity's `systemInstruction` 100% untouched.
+   * Re-attach a persisted ACP session through `session/resume`: no history replay, and the
+   * `mcpServers` passed here are the ones honoured afterwards (verified against agy 1.6.4).
+   * The model must be re-selected afterwards (`session/resume` resets config options).
+   */
+  resumeSession(opts: {
+    sessionId: string;
+    endpoint?: McpSessionEndpoint;
+    cwd?: string;
+  }): Promise<void> {
+    return this.#attachPersistedSession('session/resume', opts);
+  }
+
+  /**
+   * Load a persisted ACP session through `session/load` (replays historical updates): the
+   * fallback when the host cannot `resume`, and the only way to open a trajectory this plugin
+   * has just rewritten into the session's SQLite database.
    */
   async loadSession(opts: {
     sessionId: string;
     endpoint?: McpSessionEndpoint;
     cwd?: string;
   }): Promise<void> {
+    return this.#attachPersistedSession('session/load', opts);
+  }
+
+  async #attachPersistedSession(
+    method: 'session/resume' | 'session/load',
+    opts: { sessionId: string; endpoint?: McpSessionEndpoint; cwd?: string },
+  ): Promise<void> {
     await this.start();
     const hasTools = Boolean(opts.endpoint?.hasTools);
     const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
@@ -337,7 +366,7 @@ export class AcpWorkerClient {
     this.#sessions.set(opts.sessionId, { endpoint: opts.endpoint });
     try {
       await this.#rpc(
-        'session/load',
+        method,
         {
           sessionId: opts.sessionId,
           cwd: opts.cwd ?? this.#cwd,
@@ -443,31 +472,62 @@ export class AcpWorkerClient {
   }
 
   #attachStdoutReader(proc: ChildProcessWithoutNullStreams): void {
-    let buffer: Buffer = Buffer.alloc(0);
+    const toFrameError = (err: unknown): Error =>
+      err instanceof SyntaxError
+        ? new Error(`Malformed JSON-RPC frame from agy: ${String(err)}`)
+        : err instanceof Error
+          ? err
+          : new Error(String(err));
+    // Frame fragments are collected per frame and joined once when its newline arrives, so a
+    // large frame costs one concat instead of one per chunk.
+    let fragments: Buffer[] = [];
+    let bufferedBytes = 0;
+    const takeFrame = (): Buffer | undefined => {
+      for (let i = 0; i < fragments.length; i++) {
+        const newlineIdx = fragments[i]!.indexOf(0x0a);
+        if (newlineIdx < 0) continue;
+        const head = fragments[i]!.subarray(0, newlineIdx);
+        const rest = fragments[i]!.subarray(newlineIdx + 1);
+        const frame = fragments.length === 1 ? head : Buffer.concat([...fragments.slice(0, i), head]);
+        fragments = rest.length > 0 ? [rest] : [];
+        bufferedBytes = rest.length;
+        return frame;
+      }
+      return undefined;
+    };
+    const dispatch = (frame: Buffer): void => {
+      if (frame.byteLength > MAX_NDJSON_LINE_BYTES) {
+        throw new Error(`ACP frame exceeded ${MAX_NDJSON_LINE_BYTES} bytes limit`);
+      }
+      const line = frame.toString('utf8').trim();
+      if (!line) return;
+      this.#handleIncomingMessage(JSON.parse(line) as JsonRpcWireMessage);
+    };
     proc.stdout.on('data', (chunk: Buffer) => {
-      buffer = buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([buffer, chunk]);
-      while (true) {
-        const newlineIdx = buffer.indexOf(0x0a); // '\n'
-        if (newlineIdx < 0) {
-          if (buffer.byteLength > MAX_NDJSON_LINE_BYTES) {
-            this.#handleFatalClose(
-              new Error(`ACP frame exceeded ${MAX_NDJSON_LINE_BYTES} bytes limit`),
-            );
-            buffer = Buffer.alloc(0);
-          }
-          break;
+      fragments.push(chunk);
+      bufferedBytes += chunk.byteLength;
+      try {
+        for (let frame = takeFrame(); frame !== undefined; frame = takeFrame()) dispatch(frame);
+        if (bufferedBytes > MAX_NDJSON_LINE_BYTES) {
+          throw new Error(`ACP frame exceeded ${MAX_NDJSON_LINE_BYTES} bytes limit`);
         }
-        const lineBuf = buffer.subarray(0, newlineIdx);
-        buffer = buffer.subarray(newlineIdx + 1);
-        const line = lineBuf.toString('utf8').trim();
-        if (!line) continue;
-        try {
-          const parsed = JSON.parse(line) as JsonRpcWireMessage;
-          this.#handleIncomingMessage(parsed);
-        } catch (err) {
-          this.#handleFatalClose(new Error(`Malformed JSON-RPC frame from agy: ${String(err)}`));
-          break;
-        }
+      } catch (err) {
+        fragments = [];
+        bufferedBytes = 0;
+        this.#handleFatalClose(toFrameError(err));
+      }
+    });
+    // A frame still buffered at EOF has no newline; deliver it when it is complete JSON, drop
+    // it when the dying process cut it short.
+    proc.stdout.on('end', () => {
+      if (bufferedBytes === 0) return;
+      const frame = fragments.length === 1 ? fragments[0]! : Buffer.concat(fragments);
+      fragments = [];
+      bufferedBytes = 0;
+      try {
+        dispatch(frame);
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) this.#handleFatalClose(toFrameError(err));
       }
     });
   }
@@ -597,11 +657,42 @@ export class AcpWorkerClient {
     });
   }
 
+  /** Serialised stdin writes: a frame is only handed to the pipe after the previous one flushed. */
+  #writeQueue: Promise<void> = Promise.resolve();
+
   #writeJsonRpc(payload: Record<string, unknown>): void {
     if (!this.#proc || this.#closed) {
       throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
     }
-    this.#proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
+    const line = JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n';
+    this.#writeQueue = this.#writeQueue
+      .then(() => this.#writeLine(line))
+      .catch((err: unknown) => {
+        // A broken pipe ends the host like a crash would; later writes then fail fast.
+        this.#handleFatalClose(
+          new Error(`Antigravity stdin write failed: ${err instanceof Error ? err.message : String(err)}`),
+        );
+      });
+  }
+
+  async #writeLine(line: string): Promise<void> {
+    const stdin = this.#proc?.stdin;
+    if (!stdin || this.#closed) {
+      throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
+    }
+    // `write() === false` means the pipe is full: wait for `drain` instead of buffering blindly.
+    if (!stdin.write(line)) {
+      await new Promise<void>((resolve, reject) => {
+        const onDrain = () => { cleanup(); resolve(); };
+        const onError = (err: Error) => { cleanup(); reject(err); };
+        const cleanup = () => {
+          stdin.removeListener('drain', onDrain);
+          stdin.removeListener('error', onError);
+        };
+        stdin.once('drain', onDrain);
+        stdin.once('error', onError);
+      });
+    }
   }
 
   #handleFatalClose(error: Error, fatal = true): void {

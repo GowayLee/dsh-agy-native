@@ -28,6 +28,11 @@ async function collectChunks(iterable) {
   }
   return chunks;
 }
+/** Trajectory files of one fake-agy session that still exist under the suite state dir. */
+const sessionFiles = sessionId =>
+  [`conversations/${sessionId}.db`, `brain/${sessionId}`, `annotations/${sessionId}.pbtxt`]
+    .map(rel => path.join(SUITE_AGY_STATE_DIR, rel))
+    .filter(file => fs.existsSync(file));
 
 test('AgyAcpAdapter streams reasoning, parallel tool-calls, warm continuation, images, and isolates aux calls', async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-adapter-test-'));
@@ -715,11 +720,12 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
     assert.equal(stepUsages.reduce((s, u) => s + (u.cacheReadTokens ?? 0), 0), 16_500);
     assert.equal(stepUsages.reduce((s, u) => s + u.outputTokens, 0), 450);
 
-    // Compaction (`purpose: 'compaction'`) MUST reuse the existing warm ACP session with `tools`
-    // 100% intact (preserving KV cache & sending only the incremental directive, zero cold replay!),
-    // even when DSH's compaction selection omits the retained recent tail!
+    // Compaction (`purpose: 'compaction'`) runs on its own one-shot ACP session with DSH's messages
+    // executed verbatim: the selected history goes into the fresh session's SQLite trajectory and
+    // only the compaction directive is prompted. The main-line session is never touched, and the
+    // one-shot session's files are gone once it is closed.
     const warmSessionBeforeCompact = history[history.length - 1].source.replayState.response.acpSessionId;
-    // Select only Turn 1 (`history.slice(0, 2)`) as the shadowed span while Turn 2 (`CALL_SPARSE_USAGE_LOOP`) is retained!
+    // Select only Turn 1 (`history.slice(0, 2)`) while Turn 2 (`CALL_SPARSE_USAGE_LOOP`) is retained.
     const compactionMessages = [
       ...history.slice(0, 2),
       {
@@ -740,19 +746,13 @@ test('AgyAcpAdapter emits valid per-step usage when agy omits usage_update and r
     );
     const compactFinish = compactChunks.find((c) => c.type === 'finish');
     assert.equal(compactFinish.reason.kind, 'stop');
+    const compactSessionId = compactFinish.replayState.response.acpSessionId;
+    assert.notEqual(compactSessionId, warmSessionBeforeCompact, 'compaction never runs on the main-line ACP session');
     const compactText = compactChunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
-    assert.match(
-      compactText,
-      new RegExp(`Session=${warmSessionBeforeCompact} Turn=3`),
-      'Compaction must run incrementally on the existing warm ACP session (hitting KV cache), never opening a cold session',
-    );
-    assert.doesNotMatch(
-      compactText,
-      /<conversation_history>/,
-      'Warm compaction must never cold-replay conversation_history into a single prompt',
-    );
-    assert.match(compactText, /\[Compaction boundary: Condense ONLY the earlier conversation span/);
-    assert.match(compactText, /You are now acting as a compaction engine/);
+    assert.match(compactText, new RegExp(`Session=${compactSessionId} `));
+    assert.match(compactText, /Prompt="ECHO_PROMPT You are now acting as a compaction engine\. Output only checkpoint text\."/);
+    assert.match(compactText, /DbText="[\s\S]*Warm baseline turn 1/, 'DSH history reaches the one-shot session through SQLite hydration');
+    assert.deepEqual(sessionFiles(compactSessionId), [], 'the one-shot session is removed from disk once closed');
 
     // Next post-compaction assistant turn starts cleanly on a fresh ACP session with the compacted checkpoint
     const postCompactChunks = await collectChunks(
@@ -825,7 +825,8 @@ test('issue #5: fresh, warm and resumed requests use only advertised IDs', async
   adapter.catalog.update([]);
   const resumed = [...history, second, user('resume')];
   await turn(resumed);
-  assert.match(log(), /session\/load:[\s\S]*session\/new:[\s\S]*session\/set_model:gemini-4-carbon\n/);
+  assert.match(log(), /session\/resume:[\s\S]*session\/new:[\s\S]*session\/set_model:gemini-4-carbon\n/);
+  assert.doesNotMatch(log(), /session\/load/, 'a resume-capable host never replays history through session/load');
   assert.doesNotMatch(log(), /carbon-medium/);
   fs.writeFileSync(models, '[]');
   for (const cached of [true, false]) {
@@ -1231,13 +1232,16 @@ test('AgyAcpAdapter converts 300KB non-Gemini conversation into native SQLite tr
   }
 });
 
-test('AgyAcpAdapter reuses the exact same warm ACP session for mid-turn compaction while MCP tool calls are suspended', async () => {
+test('AgyAcpAdapter runs mid-turn compaction on its own one-shot ACP session and leaves the suspended main turn untouched', async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-midturn-compact-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
     batchWindowMs: 25,
   });
   const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+  const toolResultMessage = (toolCallId, text, id) => ({
+    id, role: 'tool', toolCallId, content: [{ type: 'text', text }], source: { kind: 'tool' },
+  });
 
   const tools = [
     { name: 'get_left', description: 'Get left value', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
@@ -1266,7 +1270,7 @@ test('AgyAcpAdapter reuses the exact same warm ACP session for mid-turn compacti
       source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
     };
 
-    // Turn 2 Step 1: trigger parallel tool calls so ACP session suspends with pendingToolCallIds > 0
+    // Turn 2 Step 1: trigger parallel tool calls so the ACP session suspends with pendingToolCallIds > 0
     const u2 = { id: 'u-mt-2', role: 'user', content: [{ type: 'text', text: 'CALL_PARALLEL_TOOLS inspect files' }], source: { kind: 'user' } };
     const t2Step1Chunks = await collectChunks(
       adapter.stream({
@@ -1281,8 +1285,9 @@ test('AgyAcpAdapter reuses the exact same warm ACP session for mid-turn compacti
     assert.equal(t2Step1Finish.reason.kind, 'tool-calls');
     assert.equal(t2Step1Finish.replayState.response.acpSessionId, warmSessionId);
 
-    // Mid-turn compaction triggers BEFORE DSH resolves the pending tool calls!
-    // Adapter must cancel the suspended turn in-place and run compaction on the EXACT SAME warmSessionId.
+    // Mid-turn compaction triggers BEFORE DSH resolves the pending tool calls. It runs on its own
+    // one-shot session: history → fresh SQLite trajectory, only the directive prompted, files
+    // deleted afterwards. The suspended main turn is not cancelled or closed.
     const compactChunks = await collectChunks(
       adapter.stream({
         provider: 'agy-acp',
@@ -1302,18 +1307,41 @@ test('AgyAcpAdapter reuses the exact same warm ACP session for mid-turn compacti
     );
     const compactFinish = compactChunks.find((c) => c.type === 'finish');
     assert.equal(compactFinish.reason.kind, 'stop');
-    assert.equal(
-      compactFinish.replayState.response.acpSessionId,
-      warmSessionId,
-      'Mid-turn compaction must reuse the exact same warm ACP session ID to preserve KV cache',
-    );
+    const compactSessionId = compactFinish.replayState.response.acpSessionId;
+    assert.notEqual(compactSessionId, warmSessionId, 'compaction never runs on the main-line ACP session');
     const compactText = compactChunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
-    assert.match(compactText, new RegExp(`Session=${warmSessionId} Turn=3`));
-    assert.doesNotMatch(compactText, /<conversation_history>/);
-    assert.match(compactText, /\[Compaction boundary: Condense ONLY the earlier conversation span/);
-    assert.match(compactText, /interrupted tool calls/);
+    assert.match(compactText, new RegExp(`Session=${compactSessionId} `));
+    assert.match(compactText, /Prompt="ECHO_PROMPT Summarize earlier span into checkpoint\."/);
+    assert.doesNotMatch(compactText, /Prompt="[^"]*Turn 1 baseline/);
+    assert.match(compactText, /DbText="[\s\S]*Turn 1 baseline/, 'DSH history reaches the one-shot session through SQLite hydration');
+    assert.deepEqual(sessionFiles(compactSessionId), [], 'the one-shot session is removed from disk once closed');
 
-    // Post-compaction main turn must open a fresh clean ACP session cleanly (without stale cancelled state)
+    // The suspended main turn is still warm: delivering the tool results continues on the same session.
+    const step1Blocks = t2Step1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
+    const results = step1Blocks
+      .filter((b) => b.type === 'tool-call')
+      .map((tc, i) => toolResultMessage(tc.id, `res-${i}`, `t-mt-2-${i}`));
+    const t2Step2Chunks = await collectChunks(
+      adapter.stream({
+        provider: 'agy-acp',
+        model: 'gemini-4-carbon',
+        sessionId: 'dsh-midturn-compact-1',
+        messages: [
+          u1,
+          a1,
+          u2,
+          { id: 'a-mt-2', role: 'assistant', content: step1Blocks, source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t2Step1Finish.replayState } },
+          ...results,
+        ],
+        tools,
+      }),
+    );
+    const t2Step2Finish = t2Step2Chunks.find((c) => c.type === 'finish');
+    assert.equal(t2Step2Finish.reason.kind, 'stop');
+    assert.equal(t2Step2Finish.replayState.response.acpSessionId, warmSessionId, 'compaction left the suspended main turn intact');
+    assert.match(t2Step2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text, /Combined=/);
+
+    // Post-compaction main turn (mutated prefix) opens a fresh clean ACP session cleanly.
     const postChunks = await collectChunks(
       adapter.stream({
         provider: 'agy-acp',
@@ -1392,7 +1420,7 @@ test('Wave 1: a whitespace-only final reply fails as EMPTY_RESPONSE on the same 
   }
 });
 
-test('Wave 1: a failed session/load never patches the original trajectory, says why, and cold-rebuilds on a fresh session', { timeout: 12000 }, async () => {
+test('Wave 1: a failed session/resume never patches the original trajectory, says why, and cold-rebuilds on a fresh session', { timeout: 12000 }, async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-no-repair-'));
   const prevStateDir = process.env.AGY_STATE_DIR;
   const stateDir = path.join(tmpRoot, 'agy-state');
@@ -1445,7 +1473,7 @@ test('Wave 1: a failed session/load never patches the original trajectory, says 
     const before = sha256(s1Db);
 
     // Turn 3: agy refuses to resume S1. The adapter must leave the file untouched and rebuild cold.
-    fs.writeFileSync(path.join(tmpRoot, 'fail-load'), '1');
+    fs.writeFileSync(path.join(tmpRoot, 'fail-resume'), '1');
     const logBeforeTurn3 = fs.readFileSync(path.join(tmpRoot, 'rpc.log'), 'utf8');
     const t3 = await stream('dsh-no-repair', [
       { id: 'u-t1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
@@ -1463,7 +1491,7 @@ test('Wave 1: a failed session/load never patches the original trajectory, says 
     assert.match(report.dbStepTypes, /^14,15/);
     assert.match(
       fs.readFileSync(path.join(tmpRoot, 'rpc.log'), 'utf8').slice(logBeforeTurn3.length),
-      /^session\/load:[\s\S]*session\/new:[\s\S]*session\/load:/,
+      /^session\/resume:[\s\S]*session\/new:[\s\S]*session\/load:/,
       'resume attempt → fresh session → hydrate + load',
     );
 
@@ -1515,13 +1543,14 @@ test('Wave 1: a failed session/load never patches the original trajectory, says 
   }
 });
 
-test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating subsequent main-session turns', { timeout: 10000 }, async () => {
+test('purpose="ephemeral" runs on its own one-shot ACP session with the full messages and never touches the main-line session', { timeout: 10000 }, async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ephemeral-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
     batchWindowMs: 10,
   });
   const adapter = new AgyAcpAdapter({ getConfig: () => cfg });
+  const textBlock = chunks => chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
 
   try {
     const tools = [
@@ -1545,16 +1574,17 @@ test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating 
     const t1Finish = t1Chunks.find((c) => c.type === 'finish');
     assert.equal(t1Finish.reason.kind, 'stop');
     const warmSessionId = t1Finish.replayState.response.acpSessionId;
-    const t1Blocks = t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block);
 
     mainHistory.push({
       id: 'a-eph-1',
       role: 'assistant',
-      content: t1Blocks,
+      content: t1Chunks.filter((c) => c.type === 'block-end').map((c) => c.block),
       source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
     });
 
-    // Ephemeral call #1 (e.g. voice draft edit) reuses the exact same warm ACP session incrementally
+    // Ephemeral call #1 (e.g. voice draft edit) gets its own one-shot session: DSH's complete
+    // messages are executed (history → fresh SQLite trajectory, only the trailing prompt sent),
+    // the files are deleted afterwards, and the main-line session is not involved at all.
     const eph1Chunks = await collectChunks(
       adapter.stream({
         provider: 'agy-acp',
@@ -1571,14 +1601,16 @@ test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating 
     );
     const eph1Finish = eph1Chunks.find((c) => c.type === 'finish');
     assert.equal(eph1Finish.reason.kind, 'stop');
-    assert.equal(eph1Finish.replayState.response.acpSessionId, warmSessionId);
-    const eph1Text = eph1Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
-    assert.match(eph1Text, new RegExp(`Session=${warmSessionId} Turn=2`));
-    assert.match(eph1Text, /Ephemeral edit 1/);
-    assert.doesNotMatch(eph1Text, /Main turn 1/);
+    const eph1SessionId = eph1Finish.replayState.response.acpSessionId;
+    assert.notEqual(eph1SessionId, warmSessionId, 'an ephemeral call never runs on the main-line ACP session');
+    const eph1Text = textBlock(eph1Chunks);
+    assert.match(eph1Text, new RegExp(`Session=${eph1SessionId} `));
+    assert.match(eph1Text, /Prompt="[^"]*ECHO_PROMPT Ephemeral edit 1"/);
+    assert.doesNotMatch(eph1Text, /Prompt="[^"]*Main turn 1/, 'history is never replayed into the prompt text');
+    assert.match(eph1Text, /DbText="[\s\S]*Main turn 1/, 'DSH history reaches the one-shot session through SQLite hydration');
+    assert.deepEqual(sessionFiles(eph1SessionId), [], 'the one-shot session is removed from disk once closed');
 
-    // Ephemeral call #2 simulates raw session.deriveMessages() diverging from Context OS agent/pre-step
-    // (different earlier prefix text) and must STILL hit warm-incremental on warmSessionId!
+    // Ephemeral call #2 with a diverging earlier prefix is just another one-shot session.
     const rawDivergedHistory = [
       { id: 'u-eph-1', role: 'user', content: [{ type: 'text', text: 'UNOFFLOADED RAW DERIVE MESSAGES PREFIX' }], source: { kind: 'user' } },
       mainHistory[1],
@@ -1599,11 +1631,10 @@ test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating 
     );
     const eph2Finish = eph2Chunks.find((c) => c.type === 'finish');
     assert.equal(eph2Finish.reason.kind, 'stop');
-    assert.equal(eph2Finish.replayState.response.acpSessionId, warmSessionId);
-    const eph2Text = eph2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
-    assert.match(eph2Text, new RegExp(`Session=${warmSessionId} Turn=3`));
+    assert.notEqual(eph2Finish.replayState.response.acpSessionId, warmSessionId);
+    assert.match(textBlock(eph2Chunks), /Prompt="[^"]*ECHO_PROMPT Ephemeral edit 2"/);
 
-    // Main turn 2 (which does NOT contain eph-1/eph-2 in DSH's log) must STILL hit warm-incremental on warmSessionId!
+    // Main turn 2 (which does NOT contain eph-1/eph-2) continues warm on the untouched session.
     const t2Chunks = await collectChunks(
       adapter.stream({
         provider: 'agy-acp',
@@ -1622,10 +1653,10 @@ test('purpose="ephemeral" reuses warm ACP session KV cache without invalidating 
     assert.equal(
       t2Finish.replayState.response.acpSessionId,
       warmSessionId,
-      'Main turn after ephemeral voice edits must stay on the exact same warm ACP session without cold rebuild',
+      'the main-line session stays warm after ephemeral calls',
     );
-    const t2Text = t2Chunks.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
-    assert.match(t2Text, new RegExp(`Session=${warmSessionId} Turn=4`));
+    const t2Text = textBlock(t2Chunks);
+    assert.match(t2Text, new RegExp(`Session=${warmSessionId} Turn=2`));
     assert.match(t2Text, /Main turn 2 after edits/);
     assert.doesNotMatch(t2Text, /Main turn 1/);
   } finally {

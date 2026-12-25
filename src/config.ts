@@ -76,7 +76,12 @@ export const Config = z.object({
     .boolean()
     .default(true)
     .volatile()
-    .description('Attempt lossless ACP `session/load` recovery across worker restarts before falling back to structured transcript replay.'),
+    .description('Resume a closed ACP session (session/resume, falling back to session/load) across worker restarts before rebuilding it from history.'),
+  sessionRetentionDays: z
+    .natural()
+    .default(7)
+    .volatile()
+    .description('Days to keep AGY trajectory files inside the plugin-owned isolated data directory (0 disables age-based cleanup). Never touches ~/.gemini.'),
 });
 
 export type RawPluginConfig = Record<string, unknown>;
@@ -118,6 +123,8 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
       ? Math.round(rawMaxContextWindow)
       : DEFAULT_MAX_CONTEXT_WINDOW;
   const resumeSessions = plain.resumeSessions !== false;
+  const rawRetentionDays = Number(plain.sessionRetentionDays ?? 7);
+  const sessionRetentionDays = Number.isFinite(rawRetentionDays) && rawRetentionDays > 0 ? Math.floor(rawRetentionDays) : 0;
 
   return {
     providerId,
@@ -131,5 +138,6 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
     maxToolOutputBytes,
     maxContextWindow,
     resumeSessions,
+    sessionRetentionDays,
   };
 }

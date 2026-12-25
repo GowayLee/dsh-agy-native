@@ -5,8 +5,15 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 
+/** Mirrors the real `agy`: `<--gemini-dir>/antigravity-cli`, else `$AGY_STATE_DIR` (offline tests). */
+function fakeStateDir() {
+  const i = process.argv.indexOf('--gemini-dir');
+  if (i >= 0 && process.argv[i + 1]) return path.join(path.resolve(process.argv[i + 1]), 'antigravity-cli');
+  return process.env.AGY_STATE_DIR?.trim() || undefined;
+}
+
 function initFakeTrajectoryDb(sessionId) {
-  const stateDir = process.env.AGY_STATE_DIR?.trim();
+  const stateDir = fakeStateDir();
   if (!stateDir) return;
   const convDir = path.join(stateDir, 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
@@ -37,13 +44,25 @@ function initFakeTrajectoryDb(sessionId) {
     db.prepare(
       'INSERT OR REPLACE INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source) VALUES (?, ?, 4, 17)',
     ).run(randomUUID(), sessionId);
+    // Per-session companions and shared files the real CLI writes next to the trajectory.
+    fs.mkdirSync(path.join(stateDir, 'brain', sessionId), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'brain', sessionId, 'summary.pb'), 'brain');
+    fs.mkdirSync(path.join(stateDir, 'annotations'), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'annotations', `${sessionId}.pbtxt`), 'annotation');
+    fs.mkdirSync(path.join(stateDir, 'implicit'), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'implicit', `${randomUUID()}.pb`), 'implicit');
   } finally {
     db.close();
+  }
+  for (const shared of ['conversation_summaries.db', `log/acp-worker-${process.pid}.log`]) {
+    const file = path.join(stateDir, shared);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(file)) fs.writeFileSync(file, 'shared');
   }
 }
 
 function readFakeTrajectoryDbSteps(sessionId) {
-  const stateDir = process.env.AGY_STATE_DIR?.trim();
+  const stateDir = fakeStateDir();
   if (!stateDir) return undefined;
   const dbPath = path.join(stateDir, 'conversations', `${sessionId}.db`);
   if (!fs.existsSync(dbPath)) return undefined;
@@ -56,7 +75,7 @@ function readFakeTrajectoryDbSteps(sessionId) {
 }
 
 function appendFakeDbStep(sessionId, stepType, status, payloadBuf) {
-  const stateDir = process.env.AGY_STATE_DIR?.trim();
+  const stateDir = fakeStateDir();
   if (!stateDir) return;
   const dbPath = path.join(stateDir, 'conversations', `${sessionId}.db`);
   if (!fs.existsSync(dbPath)) return;
@@ -143,7 +162,8 @@ rl.on('line', async (line) => {
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: { image: true },
-          sessionCapabilities: { load: {}, close: {} },
+          // A `no-resume` flag file models a host without session/resume (fallback to session/load).
+          sessionCapabilities: { load: {}, ...(fs.existsSync('no-resume') ? {} : { resume: {} }), close: {} },
           _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
         },
       },
@@ -217,11 +237,12 @@ rl.on('line', async (line) => {
     return;
   }
 
-  if (msg.method === 'session/load') {
+  if (msg.method === 'session/load' || msg.method === 'session/resume') {
     const sessionId = msg.params.sessionId;
-    // One-shot resume failure injector (consumed on first use).
-    if (fs.existsSync('fail-load')) {
-      fs.unlinkSync('fail-load');
+    // One-shot attach failure injectors (consumed on first use).
+    const failFlag = msg.method === 'session/resume' ? 'fail-resume' : 'fail-load';
+    if (fs.existsSync(failFlag)) {
+      fs.unlinkSync(failFlag);
       send({ id: msg.id, error: { code: -32000, message: 'No saved session' } });
       return;
     }
@@ -242,9 +263,12 @@ rl.on('line', async (line) => {
       prompts: existing?.prompts ?? 1,
       dbSteps: loadedDbSteps,
     });
-    send({ method: 'session/update', params: { sessionId, update: {
-      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'historical load event' },
-    } } });
+    // `session/load` replays history; `session/resume` attaches without replaying anything.
+    if (msg.method === 'session/load') {
+      send({ method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'historical load event' },
+      } } });
+    }
     send({ id: msg.id, result: {} });
     return;
   }

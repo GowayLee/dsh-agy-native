@@ -20,6 +20,7 @@
 - **死守保号红线（100% 官方二进制出网 + 零 `systemInstruction` 污染 + 首轮熔断保护）**：包内**零**第三方 OAuth 客户端凭据、**零**私自发包逻辑；所有模型流量 100% 由本机官方签名的 `agy` 二进制通过标准 ACP (`agy acp --stdio`) 发出，**绝不开启** `excludeDefaultComponents: true` 且**绝不向 `systemInstruction` 注入第三方 Agent 身份提示词**（彻底避开 Cloud Code 边缘网关针对第三方系统提示词的假 `429` 拦截）；内置上游 `429/403` **第 1 次即刻熔断器**（立刻下发 `session/cancel` 阻断 `agy` 内置 8 次重试风暴并向 DSH 抛出不可重试错误），同时自动剥离环境变量中的 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 防止误扣按量计费额度。
 - **一级原生工具直连 (`eagerMcpServers`)**：在 `127.0.0.1:0` 启动带 192-bit 随机令牌鉴权的 Streamable-HTTP MCP 反向桥，配合 `enabledTools: []` + `eagerMcpServers: ['dsh']` 关闭 `agy` 内置工具、将 DSH 工具作为一级原生工具直接挂载，彻底告别 `call_mcp_tool` 绕路与 2 KB 截断，并自动清洗 `agy` 注入的 `toolSummary` 字段以兼容严格 Schema。
 - **微批并发工具聚合**：在同一微批窗口（默认 `25ms`）内自动合并多个并发 `tools/call` 请求，一次性生成多条 `ToolCallBlock` 交由 DSH 并行执行。
+- **AGY 数据目录隔离**：`agy` 以 `--gemini-dir` 跑在 `$DSH_HOME/cache/dsh-agy-native/gemini` 下，插件对它引致 `agy` 写出的每个文件负全责——一次性会话关闭即删、其余按龄清理（`sessionRetentionDays`）、摘要库失效即删；用户自己的 `~/.gemini` 永不写入、永不清理。
 - **共享 ACP 连接**：每个对话及辅助请求各用独立的 ACP 会话和经鉴权的 MCP 端点。默认 60 分钟后回收闲置会话。冷回放用文字描述历史图片，把最后一次模型回复或工具结果之后收到的消息全部作为当前输入。
 - **全模型家族、思考档位与多模态支持**：自动发现订阅账号下的全部模型与思考等级（涵盖 `Gemini 4 Neon` 含 `xhigh`、`Gemini 4 Carbon`、`Gemini 4 Argon`、`Gemini 4 Hydrogen` 含 `xhigh`、`Gemini 3.8 Flash`、`Claude Opus 5.5`、`Claude Sonnet 5.5`、`Orchestrator` 等），原生支持 DSH 图片块 (`ImageBlock`) 直传、流式思考块 (`reasoning`) 展示与精确的 `TokenUsage` 拆分统计，且使用 32 MiB JSON-RPC 帧缓冲（无 256 KiB 模型目录溢出或 56 KiB 输入截断限制）。
 
@@ -75,7 +76,8 @@ dsh plugin --profile web add -w ./dsh-agy-native-0.2.2.tgz
 | `idleMinutes` | `60` | 空闲会话 回收分钟数（设为 `0` 则常驻不回收）。 |
 | `batchWindowMs` | `25` | 并发 MCP 工具调用的微批聚合窗口（毫秒）。 |
 | `maxToolOutputBytes` | `180000` | 单次工具输出返回给 `agy` 的 UTF-8 安全字节上限（防多字节截断乱码）。 |
-| `resumeSessions` | `true` | Worker 重启后优先尝试 `session/load` 恢复会话，失败时回退到冷重建；已有轨迹绝不被原位修改。 |
+| `resumeSessions` | `true` | Worker 重启后优先重新挂接已关闭的 ACP 会话（`session/resume`，宿主不支持时退回 `session/load`），失败时回退到冷重建；已有轨迹绝不被原位修改。 |
+| `sessionRetentionDays` | `7` | AGY 轨迹文件（`conversations/<id>.db*`、`brain/<id>/`、`annotations/<id>.*`、`log/acp-*.log`、`implicit/*.pb`）在插件专属数据目录（`$DSH_HOME/cache/dsh-agy-native/gemini`，经 `agy --gemini-dir` 传入）内的保留天数，`0` 关闭按龄清理。一次性会话（目录探测、`compaction` / `ephemeral` / 标题请求）与被冷重建淘汰的旧会话在关闭后立即删除；用户自己的 `~/.gemini` 永不写入、永不清理。 |
 
 ---
 
@@ -87,7 +89,7 @@ ACP 的每个 `stopReason` 都按原样上报给 DSH：空回复或纯空白回�
 
 当本机安装的 `agy` CLI 支持 `--process-per-session` 时，适配器会自动启用该官方 ACP 参数，使每个新建 ACP 会话独立拉取自己的 HTTP MCP 工具目录（同时同会话内的多轮对话依然复用热会话）；旧版本二进制会自动保持原有启动参数。[官方 ACP 参数参考](https://antigravity.google/docs/ide/extensions/acp/#flags)
 
-在标准 DSH 会话中，模型仅接收当前已激活（非 `deferLoading`）的 DSH 工具声明；当 DSH 上层在中途动态激活新工具（如 ToolSearch 或切换权限预设）时，适配器直接通过 `session/load` 原地刷新当前 ACP 会话的 MCP 工具目录，绝不丢弃已有会话历史。当从非 Gemini 模型（DeepSeek、Claude、OpenAI）中途切入、执行 `/compact` 或会话 Fork 时，历史轮次会通过协议转换直接写入原生 `agy` SQLite 会话轨迹再经 `session/load` 加载，`session/prompt` 仅发送当轮新输入，彻底避免 `agy` 单次请求 ~192 KB 截断。在 PTC 会话中，外层调用为 `mcp_dsh_run_code`，程序内部使用已公布的 `mcp_dsh_<tool_name>` 名字；即使环境中存在同名的外部 MCP 服务器也不得调用，ACP 权限校验仅放行当前 `dsh` 桥接端已注册的工具，工具执行与审批继续完全由 DSH 接管。
+在标准 DSH 会话中，模型仅接收当前已激活（非 `deferLoading`）的 DSH 工具声明；当激活的工具集在中途变化（如 ToolSearch 或切换权限预设）时，下一轮会从历史重建 ACP 会话，使 `tools/list` 反映新工具集。当从非 Gemini 模型（DeepSeek、Claude、OpenAI）中途切入、执行 `/compact` 或会话 Fork 时，历史轮次会通过协议转换直接写入原生 `agy` SQLite 会话轨迹再经 `session/load` 加载，`session/prompt` 仅发送当轮新输入，彻底避免 `agy` 单次请求 ~192 KB 截断。在 PTC 会话中，外层调用为 `mcp_dsh_run_code`，程序内部使用已公布的 `mcp_dsh_<tool_name>` 名字；即使环境中存在同名的外部 MCP 服务器也不得调用，ACP 权限校验仅放行当前 `dsh` 桥接端已注册的工具，工具执行与审批继续完全由 DSH 接管。
 
 ---
 

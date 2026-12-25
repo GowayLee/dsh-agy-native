@@ -10,8 +10,27 @@ import type {
 
 export const MCP_SERVER_NAME = 'dsh';
 const TOKEN_HEADER = 'x-dsh-mcp-token';
+/** Upper bound for one loopback MCP request body (tool results in); larger bodies get a 413. */
+const MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024;
 
-/** Truncate UTF-8 text to at most `maxBytes` without splitting multi-byte code points. */
+/** Exclusive end index of the longest UTF-8 prefix of `buf` that fits in `maxBytes`. */
+function utf8HeadEnd(buf: Buffer, maxBytes: number): number {
+  let end = Math.min(buf.byteLength, Math.max(0, maxBytes));
+  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
+    end--;
+  }
+  return end;
+}
+
+const TRUNCATION_MARKER = '\n[truncated]';
+/** The full footer is only used when at least this much content survives beside it. */
+const MIN_CONTENT_BESIDE_FOOTER_BYTES = 32;
+
+/**
+ * Truncate UTF-8 text to at most `maxBytes` without splitting code points. The result ends
+ * with an explanatory footer when the budget leaves room for it (plus at least 32 bytes of
+ * content), with a short marker for tiny budgets, so truncation stays visible at any size.
+ */
 export function truncateToolOutputUtf8(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return text;
   const buf = Buffer.from(text, 'utf8');
@@ -19,12 +38,14 @@ export function truncateToolOutputUtf8(text: string, maxBytes: number): string {
 
   const footer = `\n\n[Output truncated at ${maxBytes} bytes by dsh-agy-native; refine your query or read with offset/limit.]`;
   const footerBytes = Buffer.byteLength(footer, 'utf8');
-  const target = Math.max(64, maxBytes - footerBytes);
-  let end = Math.min(buf.byteLength, target);
-  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
-    end--;
-  }
-  return buf.subarray(0, end).toString('utf8') + footer;
+  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER, 'utf8');
+  const marker =
+    footerBytes + MIN_CONTENT_BESIDE_FOOTER_BYTES <= maxBytes
+      ? footer
+      : markerBytes <= maxBytes
+        ? TRUNCATION_MARKER
+        : '';
+  return buf.subarray(0, utf8HeadEnd(buf, maxBytes - Buffer.byteLength(marker, 'utf8'))).toString('utf8') + marker;
 }
 
 /** Encode arbitrary DSH tool names into safe MCP tool identifiers (`[a-zA-Z0-9_-]`). */
@@ -431,6 +452,11 @@ export class LoopbackMcpBridge {
         resolve(this.#url);
       });
     });
+    // A failed listen must not be memoised: the next caller retries instead of keeping a
+    // permanently rejected promise.
+    this.#listenPromise.catch(() => {
+      this.#listenPromise = undefined;
+    });
 
     return this.#listenPromise;
   }
@@ -494,8 +520,20 @@ export class LoopbackMcpBridge {
     }
 
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let receivedBytes = 0;
+    let tooLarge = false;
+    req.on('data', (chunk: Buffer) => {
+      receivedBytes += chunk.byteLength;
+      if (receivedBytes > MAX_HTTP_BODY_BYTES) {
+        tooLarge = true;
+        res.writeHead(413).end();
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (tooLarge) return;
       if (this.#endpoints.get(endpoint.token) !== endpoint) {
         res.writeHead(401).end();
         return;

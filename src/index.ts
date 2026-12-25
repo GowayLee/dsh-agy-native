@@ -65,8 +65,11 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
     throw new Error('dsh-agy-native: dshHomePath service unavailable; cannot locate the DSH cache directory');
   }
 
+  // Plugin-owned AGY data root: `agy acp --gemini-dir` keeps every trajectory, brain and log
+  // file the plugin causes out of the user's own ~/.gemini (which is never written or cleaned).
   const adapter = new AgyAcpAdapter({
     getConfig: settings,
+    geminiDir: homePath('cache', 'dsh-agy-native', 'gemini'),
     catalog: new AgyModelCatalog({
       cacheDir: homePath('cache', 'dsh-agy-native'),
       getMaxContextWindow: () => settings().maxContextWindow,

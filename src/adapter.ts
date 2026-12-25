@@ -34,11 +34,16 @@ export class AgyAcpAdapter extends LlmAdapter {
     logger?: AgyLogger;
     hostStaleReasonProbe?: HostStaleReasonProbe;
     transportIdleGraceMs?: number;
+    /** Plugin-owned AGY data root (`--gemini-dir`), normally `dshHomePath('cache', 'dsh-agy-native', 'gemini')`. */
+    geminiDir?: string;
     onCatalogError?: (error: string | undefined) => void;
     onTierUpdated?: (tierName: string | undefined) => void;
   }) {
     super();
-    this.#getConfig = opts.getConfig;
+    const baseConfig = opts.getConfig;
+    this.#getConfig = opts.geminiDir
+      ? () => ({ ...baseConfig(), geminiDir: opts.geminiDir })
+      : baseConfig;
     this.#catalog =
       opts.catalog ??
       new AgyModelCatalog({
@@ -130,6 +135,8 @@ export class AgyAcpAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    // Throttled (once per hour) age sweep: the first stream of a process is the host start.
+    this.#pool.sweepAgedStorage();
     return this.#pool.stream(options);
   }
 

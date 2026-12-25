@@ -6,11 +6,12 @@ import type {
   TokenUsage,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
-import { resolveAgyConversationDbPath } from './agy-paths.js';
+import { resolveAgyConversationDbPath, resolveAgyStateDir } from './agy-paths.js';
 import { AcpWorkerClient, type AcpAgentCapabilitiesSummary, type AcpNewSessionResult, type AcpStreamCallbacks } from './acp-client.js';
 import { isStaleHostSpawnError, resolveAgyBinary, supportsProcessPerSession } from './binary.js';
 import type { AgyModelCatalog } from './catalog.js';
 import { type AgyLogger, noopLogger, redactSensitive } from './logging.js';
+import { AgyStorageGc } from './storage-gc.js';
 import {
   computeToolsFingerprint,
   type LoopbackMcpBridge,
@@ -534,6 +535,7 @@ export class SharedTransport {
       cwd: cfg.workingDirectory,
       startupTimeoutMs: cfg.startupTimeoutMs,
       extraArgs,
+      geminiDir: cfg.geminiDir,
     });
     client.onFatalClose = (error, host) => this.#handleFatalClose(error, host);
     this.#current = client;
@@ -583,6 +585,8 @@ export class SessionRuntime {
   readonly #ownsTransport: boolean;
   readonly #onIdle?: () => void;
   readonly #logger: AgyLogger;
+  readonly #storageGc: AgyStorageGc;
+  readonly #oneShot: boolean;
   #client?: AcpWorkerClient;
   #endpoint?: McpSessionEndpoint;
   #activeAcpSessionId?: string;
@@ -617,6 +621,10 @@ export class SessionRuntime {
     catalog: AgyModelCatalog;
     loadImage?: ImageBytesLoader;
     logger?: AgyLogger;
+    /** File-system cleanup of the isolated AGY data directory (red-lined when not isolated). */
+    storageGc: AgyStorageGc;
+    /** Auxiliary / unkeyed slot: its ACP session is discarded with its files once the turn ends. */
+    oneShot?: boolean;
   }) {
     this.id = opts.id;
     this.#transport = opts.transport ?? new SharedTransport();
@@ -627,6 +635,8 @@ export class SessionRuntime {
     this.#catalog = opts.catalog;
     this.#loadImage = opts.loadImage;
     this.#logger = opts.logger ?? noopLogger;
+    this.#storageGc = opts.storageGc;
+    this.#oneShot = opts.oneShot ?? false;
   }
 
   get busy(): boolean {
@@ -691,7 +701,6 @@ export class SessionRuntime {
     try {
       let client = await this.#ensureClient(cfg);
 
-      const isEphemeral = options.purpose === 'ephemeral';
       const pendingIds = this.#endpoint?.getDispatchedCallIds() ?? new Set<string>();
       const syncPlan = planSessionSync({
         messages: options.messages,
@@ -701,20 +710,20 @@ export class SessionRuntime {
         currentToolsFingerprint: toolsFp,
         lastHistoryPrefixDigest: this.#lastHistoryPrefixDigest,
         pendingToolCallIds: pendingIds,
-        allowResumeFromReplay:
-          cfg.resumeSessions &&
-          !!options.sessionId &&
-          (options.purpose === undefined ||
-            options.purpose === 'compaction' ||
-            isEphemeral),
+        // Auxiliary requests never re-enter a conversation's ACP session: they run on their
+        // own one-shot session built from the complete messages DSH passed.
+        allowResumeFromReplay: cfg.resumeSessions && !!options.sessionId && options.purpose === undefined,
         dshSessionId: options.sessionId,
-        purpose: options.purpose,
       });
 
       const priorWarmSessionId = this.#activeAcpSessionId;
+      // A cold rebuild supersedes the warm session for good: once closed, its trajectory has no
+      // reader left (an aborted-but-resumable session is kept for `session/resume`).
+      const supersededSessionId = syncPlan.kind === 'cold-full-replay' ? priorWarmSessionId : undefined;
       if (syncPlan.kind !== 'resolve-pending-tools') {
         const replace = syncPlan.kind !== 'warm-incremental';
         await this.#abortInFlightTurn(replace);
+        if (supersededSessionId) await this.#storageGc.deleteSessionFiles([supersededSessionId]);
         if (replace || !this.#activeAcpSessionId) {
           this.#endpoint?.dispose();
           this.#endpoint = undefined;
@@ -728,13 +737,20 @@ export class SessionRuntime {
           : syncPlan.kind === 'warm-incremental' && !this.#activeAcpSessionId
             ? priorWarmSessionId
             : undefined;
-      if (reloadSessionId && client.capabilities?.loadSession) {
+      const caps = client.capabilities;
+      if (reloadSessionId && (caps?.resumeSession || caps?.loadSession)) {
         try {
-          const resumeDbPath = resolveAgyConversationDbPath(reloadSessionId);
+          const resumeDbPath = resolveAgyConversationDbPath(reloadSessionId, { geminiDir: cfg.geminiDir });
           if (fs.existsSync(resumeDbPath)) {
             await waitForSqliteWalClear(resumeDbPath);
           }
-          await client.loadSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
+          // session/resume re-attaches without replaying history and honours the endpoint passed
+          // here (verified against agy 1.6.4); session/load stays as the fallback.
+          if (caps?.resumeSession) {
+            await client.resumeSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
+          } else {
+            await client.loadSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
+          }
           this.#activeAcpSessionId = reloadSessionId;
           this.#activeRawModelId = undefined;
           resumed = true;
@@ -871,7 +887,7 @@ export class SessionRuntime {
               loadImage: this.#loadImage,
               signal: options.signal,
             });
-            if (resumed && options.purpose !== 'compaction' && !isEphemeral) {
+            if (resumed) {
               const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames ?? false);
               if (routing) promptParts.unshift({ type: 'text', text: routing });
             }
@@ -893,7 +909,7 @@ export class SessionRuntime {
                 );
               }
               const freshSessionId = this.#activeAcpSessionId;
-              const dbPath = resolveAgyConversationDbPath(freshSessionId);
+              const dbPath = resolveAgyConversationDbPath(freshSessionId, { geminiDir: cfg.geminiDir });
               if (!fs.existsSync(dbPath)) {
                 throw new Error(
                   `Cannot rebuild multi-turn history: expected agy SQLite trajectory database at ${dbPath}.`,
@@ -1017,7 +1033,7 @@ export class SessionRuntime {
                 }
               : {}),
           };
-          if (!isEphemeral) {
+          if (options.purpose === undefined) {
             this.#lastToolsFingerprint = toolsFp;
             this.#lastHistoryPrefixDigest = historyPrefixDigest;
           }
@@ -1256,14 +1272,18 @@ export class SessionRuntime {
         detachStaged();
         queue.close();
         if (this.#activeAcpSessionId) client.setStreamCallbacks(this.#activeAcpSessionId);
-        if (
-          !delivered ||
-          options.purpose === 'compaction' ||
-          (isEphemeral && (syncPlan.kind === 'cold-full-replay' || this.hasPendingToolTurn))
-        ) {
+        if (!delivered || options.purpose !== undefined) {
+          // One-shot sessions (auxiliary requests, unkeyed requests) end with their turn and are
+          // removed from disk right after closing; a host switch may also have left a newer
+          // endpoint behind that only this runtime still references.
+          const finishedSessionId = this.#activeAcpSessionId;
+          this.#endpoint?.dispose();
           endpoint.dispose();
           this.#endpoint = undefined;
           await this.#abortInFlightTurn(true, cancelSent);
+          if (finishedSessionId && this.#oneShot) {
+            await this.#storageGc.deleteSessionFiles([finishedSessionId]);
+          }
         } else {
           // The step handed tool calls to DSH; keep listening for an abort while DSH runs them.
           this.#armGapAbort(options.signal, endpoint);
@@ -1289,6 +1309,7 @@ export class SessionRuntime {
     const client = this.#client;
     this.#client = undefined;
     if (sessionId) await client?.closeSession(sessionId);
+    if (sessionId && this.#oneShot) await this.#storageGc.deleteSessionFiles([sessionId]);
     this.#transport.unbind(this);
     if (this.#ownsTransport) await this.#transport.dispose();
   }
@@ -1414,6 +1435,7 @@ export class SessionRuntime {
       if (probe.availableModels.length) this.#catalog.update(probe.availableModels, probe.tier);
     } finally {
       await client.closeSession(probe.sessionId);
+      await this.#storageGc.deleteSessionFiles([probe.sessionId]);
     }
   }
 
@@ -1628,12 +1650,29 @@ export class AgyWorkerPool {
   #transportIdleTimer?: NodeJS.Timeout;
   readonly #logger: AgyLogger;
   readonly #transportIdleGraceMs: number;
+  readonly #storageGc: AgyStorageGc;
 
   constructor(opts: AgyPoolOptions) {
-    this.#opts = opts;
     this.#logger = opts.logger ?? noopLogger;
     this.#transportIdleGraceMs = opts.transportIdleGraceMs ?? DEFAULT_TRANSPORT_IDLE_GRACE_MS;
+    const cfg = opts.getConfig();
+    this.#storageGc = new AgyStorageGc({
+      stateDir: resolveAgyStateDir({ geminiDir: cfg.geminiDir }),
+      getRetentionDays: () => this.#opts.getConfig().sessionRetentionDays,
+      logger: this.#logger,
+    });
+    this.#opts = opts;
     this.#transport = this.#makeTransport();
+  }
+
+  /** Age-based backstop over the isolated data directory; never touches a live ACP session. */
+  sweepAgedStorage(): void {
+    const active = new Set<string>();
+    for (const slot of this.#sessions.values()) {
+      const id = slot.activeAcpSessionId;
+      if (id) active.add(id);
+    }
+    void this.#storageGc.sweepAged(active);
   }
 
   async ensureCatalogLoaded(): Promise<void> {
@@ -1651,7 +1690,7 @@ export class AgyWorkerPool {
 
   async #probeCatalog(): Promise<void> {
     this.#clearTransportIdleTimer();
-    const probe = new SessionRuntime({ ...this.#opts, transport: this.#transport, id: 'catalog' });
+    const probe = new SessionRuntime({ ...this.#opts, storageGc: this.#storageGc, transport: this.#transport, id: 'catalog' });
     try {
       await probe.probeCatalog();
     } finally {
@@ -1671,7 +1710,14 @@ export class AgyWorkerPool {
       const idle = this.#transport;
       this.#transport = this.#makeTransport();
       this.#logger.info(`no ACP session left; closing the idle agy host after ${this.#transportIdleGraceMs}ms`);
-      void idle.dispose();
+      void idle.dispose().then(async () => {
+        this.sweepAgedStorage();
+        await this.#storageGc.deleteSummariesIfStale();
+      }, (error: unknown) => {
+        this.#logger.warn(
+          `idle agy host disposal failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
+        );
+      });
     }, this.#transportIdleGraceMs);
     this.#transportIdleTimer.unref?.();
   }
@@ -1724,16 +1770,9 @@ export class AgyWorkerPool {
         ? options.signal.reason
         : new LlmError('Antigravity turn aborted before start', 'ABORTED');
     }
-    const existingSlot = options.sessionId
-      ? this.#sessions.get(String(options.sessionId))
-      : undefined;
-    const usesConversationSession =
-      Boolean(options.sessionId) &&
-      (options.purpose === undefined ||
-        options.purpose === 'compaction' ||
-        (options.purpose === 'ephemeral' &&
-          !existingSlot?.hasPendingToolTurn &&
-          !(existingSlot && this.#locks.has(existingSlot))));
+    // Only conversation turns own a conversation slot; every auxiliary request (compaction,
+    // ephemeral, titles, ...) gets its own one-shot slot so it can never touch the main line.
+    const usesConversationSession = Boolean(options.sessionId) && options.purpose === undefined;
     let key: string | symbol = usesConversationSession
       ? String(options.sessionId)
       : Symbol('request');
@@ -1753,8 +1792,10 @@ export class AgyWorkerPool {
       this.#clearTransportIdleTimer();
       slot = new SessionRuntime({
         ...this.#opts,
+        storageGc: this.#storageGc,
         transport: this.#transport,
         id: String(key),
+        oneShot: typeof key === 'symbol',
         onIdle: () => {
           this.#sessions.delete(key);
           this.#scheduleTransportIdleExit();

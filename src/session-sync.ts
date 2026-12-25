@@ -587,7 +587,57 @@ export async function buildInitialTurnPromptParts(opts: {
     signal: opts.signal,
   });
   parts.push(...currentParts);
-  return parts;
+  return fitPromptPartsToStepBudget(parts);
+}
+
+/**
+ * Keep a first-turn prompt inside `agy`'s per-step truncation budget (`agy` cuts a
+ * `USER_INPUT` step at 192,000 bytes silently; this plugin stays below with 176,000).
+ * Earlier context (guidelines, ambient snapshots, preceding inputs) is cut first, always with
+ * an explicit notice; the latest input keeps its tail and only loses its middle when it alone
+ * exceeds the budget.
+ */
+/** An earlier segment is only kept in part when the remainder is more than this; slivers go. */
+const MIN_KEPT_SEGMENT_BYTES = 96;
+
+export function fitPromptPartsToStepBudget(parts: readonly AcpPromptPart[]): AcpPromptPart[] {
+  const textBytes = (part: AcpPromptPart) => (part.type === 'text' ? Buffer.byteLength(part.text, 'utf8') : 0);
+  const totalBytes = parts.reduce((sum, part) => sum + textBytes(part), 0);
+  if (totalBytes <= MAX_USER_INPUT_STEP_BYTES) return [...parts];
+
+  const notice = `[dsh-agy-native: input exceeded agy's ${MAX_USER_INPUT_STEP_BYTES}-byte step limit by ${totalBytes - MAX_USER_INPUT_STEP_BYTES} bytes; context was cut to fit, the latest input is kept]\n`;
+  const budgetBytes = MAX_USER_INPUT_STEP_BYTES - Buffer.byteLength(notice, 'utf8');
+  let latestTextIndex = -1;
+  for (let i = 0; i < parts.length; i++) if (parts[i]!.type === 'text') latestTextIndex = i;
+  // The latest input's bytes are reserved first; only when it alone exceeds the budget does its
+  // middle go.
+  const latestBytes = latestTextIndex < 0 ? 0 : textBytes(parts[latestTextIndex]!);
+  const latestBudget = Math.min(latestBytes, budgetBytes);
+  let remainingBytes = budgetBytes - latestBudget;
+
+  const kept: AcpPromptPart[] = [{ type: 'text', text: notice }];
+  parts.forEach((part, index) => {
+    if (part.type !== 'text') {
+      kept.push(part);
+      return;
+    }
+    if (index === latestTextIndex) {
+      kept.push({ type: 'text', text: truncateUtf8Middle(part.text, latestBudget) });
+      return;
+    }
+    const bytes = textBytes(part);
+    if (bytes <= remainingBytes) {
+      remainingBytes -= bytes;
+      kept.push(part);
+      return;
+    }
+    // Not enough room for this earlier segment: keep what fits (never a sliver), drop the rest.
+    if (remainingBytes > MIN_KEPT_SEGMENT_BYTES) {
+      kept.push({ type: 'text', text: truncateUtf8Middle(part.text, remainingBytes) });
+    }
+    remainingBytes = 0;
+  });
+  return kept;
 }
 
 export interface PendingToolResolution {
@@ -625,6 +675,9 @@ export type SessionSyncDecision =
  * 1. `resolve-pending-tools`: settle dispatched MCP tool calls with multimodal content + trailing notes.
  * 2. `warm-incremental` / `resume-incremental`: prefix & toolset unchanged (or aborted tail repairable in-place) -> send only tail additions.
  * 3. `cold-full-replay`: prefix mutated/compacted or no resumable anchor -> open fresh session and hydrate native SQLite trajectory.
+ *
+ * Auxiliary requests (compaction, ephemeral queries, titles) never reach this planner against a
+ * conversation session: they run on their own one-shot session with `allowResumeFromReplay: false`.
  */
 export function planSessionSync(opts: {
   messages: readonly RequestMessage[];
@@ -637,194 +690,8 @@ export function planSessionSync(opts: {
   pendingToolCallIds: ReadonlySet<string>;
   allowResumeFromReplay: boolean;
   dshSessionId?: string;
-  purpose?: string;
 }): SessionSyncDecision {
   const { messages, pendingToolCallIds } = opts;
-
-  // Compaction (`purpose: 'compaction'`): reuse the existing warm (or resumable) ACP session with
-  // its full toolset intact so the entire conversation prefix hits Google's KV cache and only the
-  // trailing compaction directive is sent incrementally (avoiding cold-replay single-message limits).
-  // Even when triggered mid-turn with suspended `pendingToolCallIds`, cancelling the in-flight prompt
-  // on the same warm ACP session preserves the exact Conversation ID and full prefix KV cache.
-  if (
-    opts.purpose === 'compaction' &&
-    messages.length >= 2 &&
-    messages[messages.length - 1]!.role === 'user'
-  ) {
-    const directiveMsg = messages[messages.length - 1]!;
-    const directiveText = blocksToPlainText(directiveMsg.content).trim();
-    const cutoffMsg = messages[messages.length - 2]!;
-    const cutoffPlain =
-      cutoffMsg.role !== 'system' ? blocksToPlainText(cutoffMsg.content).trim() : '';
-    const cutoffSnippet =
-      cutoffPlain.length > 200 ? `...${cutoffPlain.slice(-200)}` : cutoffPlain;
-
-    let compAnchorIdx = -1;
-    let compAnchorReplay: AgyReplayMetadata | undefined;
-    for (let i = messages.length - 2; i >= 0; i--) {
-      const meta = extractReplayMetadata(messages[i]!);
-      if (meta) {
-        if (!opts.activeAcpSessionId || meta.acpSessionId === opts.activeAcpSessionId) {
-          compAnchorIdx = i;
-          compAnchorReplay = meta;
-          break;
-        }
-      }
-    }
-
-    const priorSystemPrompt = extractSystemPrompt(
-      messages,
-      opts.explicitSystem,
-      messages.length - 1,
-    );
-
-    if (opts.activeAcpSessionId) {
-      const effectiveToolsFp = opts.lastToolsFingerprint ?? compAnchorReplay?.toolsFingerprint;
-      const toolsMatch = !effectiveToolsFp || effectiveToolsFp === opts.currentToolsFingerprint;
-      const prefixIntact =
-        compAnchorIdx < 0 ||
-        !compAnchorReplay ||
-        !hasMutatedHistoryPrefix(
-          messages,
-          compAnchorIdx,
-          compAnchorReplay.historyPrefixDigest,
-          compAnchorReplay.historyPrefixDigest,
-          opts.explicitSystem,
-        );
-      if (toolsMatch && prefixIntact) {
-        const hasPendingToolCalls = pendingToolCallIds.size > 0;
-        const spansPendingToolResults =
-          hasPendingToolCalls &&
-          messages
-            .slice(0, messages.length - 1)
-            .some(
-              (m) =>
-                m.role === 'tool' &&
-                pendingToolCallIds.has((m as ToolResultMessage).toolCallId),
-            );
-        const compactionSpanDigest = computeHistoryPrefixDigest(
-          messages,
-          messages.length - 1,
-          opts.explicitSystem,
-        );
-        const hasRetainedTailInSession =
-          !spansPendingToolResults &&
-          Boolean(
-            hasPendingToolCalls ||
-              (opts.lastHistoryPrefixDigest &&
-                opts.lastHistoryPrefixDigest !== compactionSpanDigest),
-          );
-        const excludedClause = hasPendingToolCalls
-          ? 'Exclude any subsequent messages or interrupted tool calls in this session, as newer messages are retained verbatim after the checkpoint.'
-          : 'Exclude any subsequent messages in this session, as newer messages are retained verbatim after the checkpoint.';
-        const scopePrefix =
-          hasRetainedTailInSession && cutoffSnippet
-            ? `[Compaction boundary: Condense ONLY the earlier conversation span up through the ${cutoffMsg.role} message ending with ${JSON.stringify(cutoffSnippet)}. ${excludedClause}]\n\n`
-            : '';
-        const compactionUserMsg: RequestMessage = {
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: `${scopePrefix}${directiveText}\n\n(Important: Do not invoke any mcp_dsh_* tools; output ONLY the requested Markdown checkpoint text.)`,
-            },
-          ],
-        };
-        const unsyncedBeforeDirective =
-          compAnchorIdx >= 0 &&
-          (spansPendingToolResults ||
-            (!hasRetainedTailInSession &&
-              !messages[compAnchorIdx]!.content.some((b) => b.type === 'tool-call')))
-            ? messages.slice(compAnchorIdx + 1, messages.length - 1)
-            : [];
-        return {
-          kind: 'warm-incremental',
-          tailMessages: [...unsyncedBeforeDirective, compactionUserMsg],
-          priorSystemPrompt,
-        };
-      }
-    } else if (
-      opts.allowResumeFromReplay &&
-      compAnchorIdx >= 0 &&
-      compAnchorReplay?.acpSessionId &&
-      (!compAnchorReplay.dshSessionId || compAnchorReplay.dshSessionId === opts.dshSessionId) &&
-      (!compAnchorReplay.toolsFingerprint ||
-        compAnchorReplay.toolsFingerprint === opts.currentToolsFingerprint) &&
-      !hasMutatedHistoryPrefix(
-        messages,
-        compAnchorIdx,
-        compAnchorReplay.historyPrefixDigest,
-        compAnchorReplay.historyPrefixDigest,
-        opts.explicitSystem,
-      )
-    ) {
-      const scopePrefix = cutoffSnippet
-        ? `[Compaction boundary: Condense ONLY the earlier conversation span up through the ${cutoffMsg.role} message ending with ${JSON.stringify(cutoffSnippet)}. Exclude any subsequent messages in this session, as newer messages are retained verbatim after the checkpoint.]\n\n`
-        : '';
-      const compactionUserMsg: RequestMessage = {
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `${scopePrefix}${directiveText}\n\n(Important: Do not invoke any mcp_dsh_* tools; output ONLY the requested Markdown checkpoint text.)`,
-          },
-        ],
-      };
-      return {
-        kind: 'resume-incremental',
-        resumeAcpSessionId: compAnchorReplay.acpSessionId,
-        tailMessages: [compactionUserMsg],
-        priorSystemPrompt,
-      };
-    }
-  }
-
-  // Ephemeral side-channel queries (`purpose: 'ephemeral'`, e.g., voice draft editing):
-  // Callers read `session.deriveMessages()` directly without running `agent/pre-step` hooks
-  // (such as Context OS offloading), so the raw prefix digest can differ from the projected
-  // digest even though the live or persisted ACP session already holds the full history and
-  // warm KV cache. Always reuse the warm (or resumable) ACP session incrementally and send
-  // ONLY the trailing ephemeral user prompt.
-  if (
-    opts.purpose === 'ephemeral' &&
-    messages.length >= 2 &&
-    messages[messages.length - 1]!.role === 'user' &&
-    pendingToolCallIds.size === 0
-  ) {
-    const ephemeralMsg = messages[messages.length - 1]!;
-    let anchorReplay: AgyReplayMetadata | undefined;
-    for (let i = messages.length - 2; i >= 0; i--) {
-      const meta = extractReplayMetadata(messages[i]!);
-      if (meta) {
-        if (!opts.activeAcpSessionId || meta.acpSessionId === opts.activeAcpSessionId) {
-          anchorReplay = meta;
-          break;
-        }
-      }
-    }
-    const priorSystemPrompt = extractSystemPrompt(
-      messages,
-      opts.explicitSystem,
-      messages.length - 1,
-    );
-    if (opts.activeAcpSessionId) {
-      return {
-        kind: 'warm-incremental',
-        tailMessages: [ephemeralMsg],
-        priorSystemPrompt,
-      };
-    }
-    const sameOrLegacyDshSession =
-      !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
-    if (opts.allowResumeFromReplay && anchorReplay?.acpSessionId && sameOrLegacyDshSession) {
-      return {
-        kind: 'resume-incremental',
-        resumeAcpSessionId: anchorReplay.acpSessionId,
-        tailMessages: [ephemeralMsg],
-        priorSystemPrompt,
-      };
-    }
-  }
 
   // 1. Mid-turn suspended MCP tool calls: match dispatched ToolResultMessages by toolCallId
   if (pendingToolCallIds.size > 0 && opts.activeAcpSessionId) {

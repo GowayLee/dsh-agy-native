@@ -34,6 +34,19 @@ export {
 } from './catalog.js';
 
 export {
+  AGY_STATE_DIRNAME,
+  resolveAgyConversationDbPath,
+  resolveAgyStateDir,
+  resolveDefaultAgyStateDir,
+} from './agy-paths.js';
+
+export {
+  AgyStorageGc,
+  SUMMARIES_DB_MAX_BYTES,
+  type GcSummary,
+} from './storage-gc.js';
+
+export {
   LoopbackMcpBridge,
   MCP_SERVER_NAME,
   McpSessionEndpoint,
@@ -62,6 +75,7 @@ export {
   computeHistoryPrefixDigest,
   extractReplayMetadata,
   extractSystemPrompt,
+  fitPromptPartsToStepBudget,
   formatHarnessGuidelines,
   isAmbientContextMessage,
   planSessionSync,

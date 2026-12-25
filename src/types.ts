@@ -132,4 +132,11 @@ export interface ResolvedAgyAcpConfig {
   maxToolOutputBytes: number;
   maxContextWindow: number;
   resumeSessions: boolean;
+  /** Age-based cleanup window for trajectory files in the isolated data directory (0 = off). */
+  sessionRetentionDays: number;
+  /**
+   * Plugin-owned `--gemini-dir` root, injected by the host (`dshHomePath('cache', 'dsh-agy-native', 'gemini')`).
+   * Absent only in programmatic use without a host; `agy` then writes its default `~/.gemini`.
+   */
+  geminiDir?: string;
 }

@@ -437,6 +437,8 @@ function encodeStepMetadata(opts: {
 /**
  * Hydrate an `agy`-created SQLite session database (`<stateDir>/conversations/<sessionId>.db`)
  * with native multi-step trajectory records converted from DSH's `RequestMessage[]` history.
+ * Only a freshly created, empty database is accepted (agy 1.6.4 creates it with zero steps on
+ * `session/new`): an existing trajectory is never overwritten.
  */
 export function hydrateAgyConversationDb(opts: {
   dbPath: string;
@@ -451,6 +453,13 @@ export function hydrateAgyConversationDb(opts: {
   const db = new DatabaseSync(opts.dbPath);
   try {
     db.exec('PRAGMA busy_timeout = 3000;');
+    const existingSteps = (db.prepare('SELECT COUNT(*) AS count FROM steps').get() as { count: number })
+      .count;
+    if (existingSteps > 0) {
+      throw new Error(
+        `refusing to hydrate agy session ${opts.sessionId}: database already holds ${existingSteps} steps`,
+      );
+    }
     const metaRow = db
       .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
       .get() as { trajectory_id?: string } | undefined;
@@ -465,7 +474,6 @@ export function hydrateAgyConversationDb(opts: {
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.exec('DELETE FROM steps');
       let rowIdx = 0;
       let executionId = crypto.randomUUID();
 
