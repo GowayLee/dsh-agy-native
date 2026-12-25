@@ -94,7 +94,15 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-/** Per-ACP-session tool registration handle on the shared loopback MCP server. */
+/**
+ * Per-ACP-session tool registration handle on the shared loopback MCP server.
+ *
+ * Tool calls form a *prompt-level mailbox*. Every `tools/call` from `agy` enters as
+ * `staged`; the DSH step that is streaming claims all staged calls atomically and yields
+ * them (`claimed`); DSH's `ToolResultMessage` resolves exactly those claimed calls
+ * (`resolved`). A call that arrives while the previous batch is being yielded simply stays
+ * staged until the next DSH step claims it, so nothing is lost or left waiting forever.
+ */
 export class McpSessionEndpoint {
   readonly token: string;
   readonly path = `/mcp/${crypto.randomUUID()}`;
@@ -107,11 +115,13 @@ export class McpSessionEndpoint {
   #mcpToDsh = new Map<string, ToolSchema>();
   #callSeq = 0;
 
-  readonly #pendingById = new Map<string, PendingMcpToolCall>();
-  readonly #dispatchedIds = new Set<string>();
-  #stagingBatch: PendingMcpToolCall[] = [];
-  #batchTimer?: NodeJS.Timeout;
-  #batchListeners: Array<(batch: PendingMcpToolCall[]) => void> = [];
+  /** Received from `agy`, not yet handed to a DSH step, in arrival order. */
+  #staged: PendingMcpToolCall[] = [];
+  /** Handed to a DSH step (yielded as tool-call blocks), awaiting DSH's result. */
+  readonly #claimedById = new Map<string, PendingMcpToolCall>();
+  #signalTimer?: NodeJS.Timeout;
+  #stagedListeners: Array<() => void> = [];
+  #onClaimedCallLost?: (call: PendingMcpToolCall, reason: string) => void;
 
   constructor(opts: {
     token: string;
@@ -162,21 +172,18 @@ export class McpSessionEndpoint {
     return [...this.#mcpToDsh.keys()];
   }
 
+  /** Unfinished calls: staged (not yet shown to DSH) plus claimed (shown, result outstanding). */
   get pendingCount(): number {
-    return this.#pendingById.size;
+    return this.#staged.length + this.#claimedById.size;
   }
 
-  getPendingCalls(): PendingMcpToolCall[] {
-    return [...this.#pendingById.values()];
+  get claimedCount(): number {
+    return this.#claimedById.size;
   }
 
-  /** IDs of pending tool calls that have already been flushed to DSH (excludes staged stragglers). */
+  /** IDs of calls a DSH step has been told about and whose results are still outstanding. */
   getDispatchedCallIds(): Set<string> {
-    return new Set(this.#dispatchedIds);
-  }
-
-  getPendingCall(toolCallId: string): PendingMcpToolCall | undefined {
-    return this.#pendingById.get(toolCallId);
+    return new Set(this.#claimedById.keys());
   }
 
   /** Check whether an ACP `session/request_permission` tool request belongs to our DSH bridge. */
@@ -199,24 +206,43 @@ export class McpSessionEndpoint {
     return false;
   }
 
-  /** Wait for the next coalesced batch of MCP tool calls during an active prompt turn. */
-  onNextBatch(listener: (batch: PendingMcpToolCall[]) => void): () => void {
-    this.#batchListeners.push(listener);
-    if (this.#stagingBatch.length > 0 && !this.#batchTimer) {
-      queueMicrotask(() => this.#flushBatch());
+  /** Observe staged calls: fires (coalesced by `batchWindowMs`) while any are waiting. */
+  onStagedCalls(listener: () => void): () => void {
+    this.#stagedListeners.push(listener);
+    if (this.#staged.length > 0 && !this.#signalTimer) {
+      queueMicrotask(() => this.#signalStaged());
     }
     return () => {
-      const idx = this.#batchListeners.indexOf(listener);
-      if (idx >= 0) this.#batchListeners.splice(idx, 1);
+      const idx = this.#stagedListeners.indexOf(listener);
+      if (idx >= 0) this.#stagedListeners.splice(idx, 1);
     };
   }
 
-  /** Resolve one suspended MCP tool call with DSH's `ToolResultMessage` content (text and/or images). */
-  resolveToolCall(toolCallId: string, result: McpToolCallResolution): boolean {
-    const pending = this.#pendingById.get(toolCallId);
-    if (!pending) return false;
-    this.#pendingById.delete(toolCallId);
-    this.#dispatchedIds.delete(toolCallId);
+  /** Called when `agy` drops the HTTP connection of a call DSH already owns; the result can no longer be delivered. */
+  set onClaimedCallLost(handler: ((call: PendingMcpToolCall, reason: string) => void) | undefined) {
+    this.#onClaimedCallLost = handler;
+  }
+
+  /**
+   * Atomically take every staged call for the current DSH step. The returned calls are
+   * `claimed` from this moment: exactly the set {@link getDispatchedCallIds} reports.
+   */
+  claimStagedCalls(): PendingMcpToolCall[] {
+    const calls = this.#staged;
+    this.#staged = [];
+    for (const call of calls) this.#claimedById.set(call.toolCallId, call);
+    return calls;
+  }
+
+  /**
+   * Resolve one *claimed* call with DSH's `ToolResultMessage` content (text and/or images).
+   * Returns `not-claimed` for any id DSH was never handed (or whose client already left);
+   * callers must surface that instead of assuming success.
+   */
+  resolveToolCall(toolCallId: string, result: McpToolCallResolution): 'resolved' | 'not-claimed' {
+    const pending = this.#claimedById.get(toolCallId);
+    if (!pending) return 'not-claimed';
+    this.#claimedById.delete(toolCallId);
     const rawItems: readonly McpToolResultContentItem[] =
       result.content && result.content.length > 0
         ? result.content
@@ -230,26 +256,27 @@ export class McpSessionEndpoint {
       content,
       isError: result.isError,
     });
-    return true;
+    return 'resolved';
   }
 
-  /** Cancel all suspended MCP tool calls (e.g. on user abort or session teardown). */
+  /** Cancel every unfinished call, staged or claimed (user abort, session teardown). */
   cancelAllPending(reason = 'Cancelled'): void {
-    if (this.#batchTimer) {
-      clearTimeout(this.#batchTimer);
-      this.#batchTimer = undefined;
+    if (this.#signalTimer) {
+      clearTimeout(this.#signalTimer);
+      this.#signalTimer = undefined;
     }
-    this.#stagingBatch = [];
-    this.#dispatchedIds.clear();
-    for (const pending of this.#pendingById.values()) {
+    const all = [...this.#staged, ...this.#claimedById.values()];
+    this.#staged = [];
+    this.#claimedById.clear();
+    for (const pending of all) {
       pending.cancel(reason);
     }
-    this.#pendingById.clear();
   }
 
   dispose(): void {
     this.cancelAllPending('MCP endpoint disposed');
-    this.#batchListeners = [];
+    this.#stagedListeners = [];
+    this.#onClaimedCallLost = undefined;
     this.#onDispose();
   }
 
@@ -324,8 +351,6 @@ export class McpSessionEndpoint {
         resolve: ({ content, text, isError }) => {
           if (settled) return;
           settled = true;
-          this.#pendingById.delete(toolCallId);
-          this.#dispatchedIds.delete(toolCallId);
           const items: readonly McpToolResultContentItem[] =
             content && content.length > 0 ? content : [{ type: 'text', text: text ?? '' }];
           sendResult({
@@ -336,53 +361,46 @@ export class McpSessionEndpoint {
         cancel: (reason = 'Tool execution cancelled') => {
           if (settled) return;
           settled = true;
-          this.#pendingById.delete(toolCallId);
-          this.#dispatchedIds.delete(toolCallId);
           sendError(-32800, reason);
         },
       };
 
       res.on('close', () => {
-        if (!settled) {
-          settled = true;
-          this.#pendingById.delete(toolCallId);
-          this.#dispatchedIds.delete(toolCallId);
-        }
+        if (settled) return;
+        settled = true;
+        this.#dropCall(pending, 'agy closed the MCP connection before the tool result was delivered');
       });
 
-      this.#pendingById.set(toolCallId, pending);
-      this.#enqueueForBatch(pending);
+      this.#staged.push(pending);
+      this.#scheduleStagedSignal();
       return;
     }
 
     sendError(-32601, `Unsupported MCP method: ${String(msg.method)}`);
   }
 
-  #enqueueForBatch(call: PendingMcpToolCall): void {
-    this.#stagingBatch.push(call);
-    if (this.#batchWindowMs <= 0) {
-      this.#flushBatch();
-      return;
-    }
-    if (!this.#batchTimer) {
-      this.#batchTimer = setTimeout(() => {
-        this.#batchTimer = undefined;
-        this.#flushBatch();
-      }, this.#batchWindowMs);
+  /** Forget one call whose HTTP client left; a claimed call's DSH result can no longer be delivered. */
+  #dropCall(call: PendingMcpToolCall, reason: string): void {
+    const stagedIdx = this.#staged.indexOf(call);
+    if (stagedIdx >= 0) this.#staged.splice(stagedIdx, 1);
+    if (this.#claimedById.delete(call.toolCallId)) {
+      this.#onClaimedCallLost?.(call, reason);
     }
   }
 
-  #flushBatch(): void {
-    if (this.#stagingBatch.length === 0 || this.#batchListeners.length === 0) return;
-    const batch = this.#stagingBatch.filter((call) => this.#pendingById.has(call.toolCallId));
-    this.#stagingBatch = [];
-    if (batch.length === 0) return;
-    for (const call of batch) {
-      this.#dispatchedIds.add(call.toolCallId);
-    }
-    for (const listener of [...this.#batchListeners]) {
-      listener(batch);
-    }
+  /** Coalesce calls arriving within one batch window into a single wake-up for the streaming step. */
+  #scheduleStagedSignal(): void {
+    if (this.#signalTimer) return;
+    this.#signalTimer = setTimeout(() => {
+      this.#signalTimer = undefined;
+      this.#signalStaged();
+    }, this.#batchWindowMs);
+  }
+
+  #signalStaged(): void {
+    this.#signalTimer = undefined;
+    if (this.#staged.length === 0 || this.#stagedListeners.length === 0) return;
+    for (const listener of [...this.#stagedListeners]) listener();
   }
 }
 

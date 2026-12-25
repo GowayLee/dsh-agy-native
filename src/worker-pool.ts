@@ -1,13 +1,15 @@
 import fs from 'node:fs';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { EMPTY_RESPONSE_CODE, LlmError, ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {
   GenerateOptions,
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm';
+import { resolveAgyConversationDbPath } from './agy-paths.js';
 import { AcpWorkerClient, type AcpAgentCapabilitiesSummary, type AcpNewSessionResult, type AcpStreamCallbacks } from './acp-client.js';
-import { resolveAgyBinary, supportsProcessPerSession } from './binary.js';
+import { isStaleHostSpawnError, resolveAgyBinary, supportsProcessPerSession } from './binary.js';
 import type { AgyModelCatalog } from './catalog.js';
+import { type AgyLogger, noopLogger, redactSensitive } from './logging.js';
 import {
   computeToolsFingerprint,
   type LoopbackMcpBridge,
@@ -21,15 +23,12 @@ import {
   extractReplayMetadata,
   extractSystemPrompt,
   formatHarnessGuidelines,
-  isNativeAudioAgyModel,
   planSessionSync,
   type ImageBytesLoader,
 } from './session-sync.js';
 import {
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
-  repairAgyConversationDbTail,
-  resolveAgyConversationDbPath,
   splitMessagesForTrajectorySync,
 } from './trajectory-db.js';
 import type {
@@ -44,7 +43,8 @@ import type {
 type TurnQueueEvent =
   | { kind: 'thought'; text: string }
   | { kind: 'text'; text: string }
-  | { kind: 'tool-batch'; calls: PendingMcpToolCall[] }
+  /** The mailbox holds staged calls; the streaming step claims them itself. */
+  | { kind: 'tool-staged' }
   | { kind: 'prompt-done'; response: AcpPromptResponse }
   | { kind: 'error'; error: Error }
   | { kind: 'aborted'; reason: Error };
@@ -135,53 +135,6 @@ export function mapAcpUsageToDsh(usage?: AcpPromptUsage): TokenUsage | undefined
 }
 
 export const IMPLICIT_CACHE_TTL_MS = 3_300_000;
-export const MAX_EMPTY_OUTPUT_RETRIES = 2;
-
-function mergeContinuationUsage(
-  finalUsage: TokenUsage | undefined,
-  priorOutputTokens: number,
-  priorReasoningTokens: number,
-  fallbackUsage: TokenUsage | undefined,
-): TokenUsage | undefined {
-  if (!finalUsage) {
-    if (!fallbackUsage) return undefined;
-    if (priorOutputTokens <= fallbackUsage.outputTokens) return fallbackUsage;
-    const promptTokens =
-      fallbackUsage.inputTokens +
-      (fallbackUsage.cacheReadTokens ?? 0) +
-      (fallbackUsage.cacheWriteTokens ?? 0);
-    const outputTokens = priorOutputTokens;
-    const reasoningTokens =
-      fallbackUsage.reasoningTokens !== undefined || priorReasoningTokens > 0
-        ? Math.min(outputTokens, priorReasoningTokens)
-        : undefined;
-    return {
-      ...fallbackUsage,
-      outputTokens,
-      totalTokens: promptTokens + outputTokens,
-      ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
-    };
-  }
-  if (priorOutputTokens <= 0 && priorReasoningTokens <= 0) {
-    return finalUsage;
-  }
-  const promptTokens =
-    finalUsage.inputTokens +
-    (finalUsage.cacheReadTokens ?? 0) +
-    (finalUsage.cacheWriteTokens ?? 0);
-  const outputTokens = finalUsage.outputTokens + priorOutputTokens;
-  const hasReasoning =
-    typeof finalUsage.reasoningTokens === 'number' || priorReasoningTokens > 0;
-  const reasoningTokens = hasReasoning
-    ? Math.min(outputTokens, (finalUsage.reasoningTokens ?? 0) + priorReasoningTokens)
-    : undefined;
-  return {
-    ...finalUsage,
-    outputTokens,
-    totalTokens: promptTokens + outputTokens,
-    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
-  };
-}
 
 export interface InFlightTurnUsageState {
   emittedInput: number;
@@ -476,32 +429,118 @@ export function reconcileFinalStepUsage(
   };
 }
 
-/** Owns one ACP transport, including its initialization and crash replacement. */
-class SharedTransport {
-  #client?: AcpWorkerClient;
+/** Ask a running host why it can no longer spawn new workers; overridable so tests can simulate staleness. */
+export type HostStaleReasonProbe = (client: AcpWorkerClient) => string | undefined;
+
+/**
+ * Owns the ACP transport that serves *new* sessions plus any retiring hosts still serving
+ * their last sessions. A host is retired when its binary was replaced on disk (every new
+ * worker would fail with `-32603 fork/exec`) or when `session/new` failed that way; the
+ * sessions already running on it keep going until their runtimes release them.
+ */
+export class SharedTransport {
+  #current?: AcpWorkerClient;
   #opening?: Promise<AcpWorkerClient>;
   #closed = false;
+  /** runtime -> host it currently drives its sessions through. */
+  readonly #bindings = new Map<object, AcpWorkerClient>();
+  /** retiring host -> number of bound runtimes still using it. */
+  readonly #retiring = new Map<AcpWorkerClient, number>();
+  readonly #logger: AgyLogger;
+  readonly #staleProbe: HostStaleReasonProbe;
 
+  constructor(opts: { logger?: AgyLogger; staleProbe?: HostStaleReasonProbe } = {}) {
+    this.#logger = opts.logger ?? noopLogger;
+    this.#staleProbe = opts.staleProbe ?? ((client) => client.hostStaleReason);
+  }
+
+  /** The host that accepts new sessions, replacing a dead or stale one. */
   async get(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
     if (this.#closed) throw new Error('ACP transport disposed');
     if (this.#opening) return this.#opening;
-    if (this.#client?.alive) return this.#client;
-    this.#opening = this.#open(cfg).finally(() => { this.#opening = undefined; });
+    const current = this.#current;
+    if (current?.alive && !this.probeAndRetire(current)) return current;
+    this.#opening = this.#open(cfg).finally(() => {
+      this.#opening = undefined;
+    });
     return this.#opening;
   }
 
+  /**
+   * Ask the probe whether `client` can still spawn workers; retire it when it cannot.
+   * Returns whether the host was retired. Sessions already running on it are unaffected.
+   */
+  probeAndRetire(client: AcpWorkerClient): boolean {
+    const stale = this.#staleProbe(client);
+    if (stale === undefined) return false;
+    this.retire(client, stale);
+    return true;
+  }
+
+  /** Record that `runtime` drives its sessions through `client`. */
+  bind(runtime: object, client: AcpWorkerClient): void {
+    const previous = this.#bindings.get(runtime);
+    if (previous === client) return;
+    this.#bindings.set(runtime, client);
+    if (previous) this.#unrefRetiring(previous);
+    const count = this.#retiring.get(client);
+    if (count !== undefined) this.#retiring.set(client, count + 1);
+  }
+
+  /** `runtime` no longer uses any host (disposed, or about to move to another host). */
+  unbind(runtime: object): void {
+    const previous = this.#bindings.get(runtime);
+    if (!previous) return;
+    this.#bindings.delete(runtime);
+    this.#unrefRetiring(previous);
+  }
+
+  /**
+   * Stop sending new sessions to `client`. A host nobody is bound to is shut down at
+   * once; otherwise it keeps serving its sessions and exits when the last runtime leaves.
+   */
+  retire(client: AcpWorkerClient, reason: string): void {
+    if (this.#retiring.has(client)) return;
+    this.#logger.warn(
+      `retiring agy host pid=${client.pid} version=${client.agentVersion ?? '?'}: ${reason}`,
+    );
+    this.#retiring.set(client, 0);
+    if (this.#current === client) this.#current = undefined;
+    for (const bound of this.#bindings.values()) {
+      if (bound === client) this.#retiring.set(client, (this.#retiring.get(client) ?? 0) + 1);
+    }
+    if ((this.#retiring.get(client) ?? 0) === 0) this.#shutdownRetired(client, 'no sessions remain');
+  }
+
+  async dispose(): Promise<void> {
+    this.#closed = true;
+    await this.#opening?.catch(() => {});
+    this.#bindings.clear();
+    const hosts = [...this.#retiring.keys(), ...this.#current ? [this.#current] : []];
+    this.#retiring.clear();
+    this.#current = undefined;
+    await Promise.allSettled(hosts.map((host) => host.dispose()));
+  }
+
   async #open(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
-    await this.#client?.dispose();
+    const previous = this.#current;
+    this.#current = undefined;
+    if (previous && !this.#retiring.has(previous)) await previous.dispose();
     const agyPath = resolveAgyBinary(cfg.agyPath);
+    const extraArgs = (await supportsProcessPerSession(agyPath)) ? ['--process-per-session'] : [];
     const client = new AcpWorkerClient({
       agyPath,
       cwd: cfg.workingDirectory,
       startupTimeoutMs: cfg.startupTimeoutMs,
-      extraArgs: await supportsProcessPerSession(agyPath) ? ['--process-per-session'] : [],
+      extraArgs,
     });
-    this.#client = client;
+    client.onFatalClose = (error, host) => this.#handleFatalClose(error, host);
+    this.#current = client;
     try {
       await client.start();
+      this.#logger.info(
+        `agy host started pid=${client.pid} version=${client.agentVersion ?? '?'} exe=${agyPath}${extraArgs.length ? ` args=${extraArgs.join(' ')}` : ''}`,
+      );
       return client;
     } catch (error) {
       await client.dispose();
@@ -509,10 +548,25 @@ class SharedTransport {
     }
   }
 
-  async dispose(): Promise<void> {
-    this.#closed = true;
-    await this.#opening?.catch(() => {});
-    await this.#client?.dispose();
+  #handleFatalClose(error: Error, host: AcpWorkerClient): void {
+    this.#logger.error(
+      `agy host pid=${host.pid} version=${host.agentVersion ?? '?'} closed: ${redactSensitive(error.message)}`,
+    );
+    if (this.#current === host) this.#current = undefined;
+    this.#retiring.delete(host);
+  }
+
+  #unrefRetiring(client: AcpWorkerClient): void {
+    const count = this.#retiring.get(client);
+    if (count === undefined) return;
+    if (count <= 1) this.#shutdownRetired(client, 'last session released');
+    else this.#retiring.set(client, count - 1);
+  }
+
+  #shutdownRetired(client: AcpWorkerClient, why: string): void {
+    this.#retiring.delete(client);
+    this.#logger.info(`closing retired agy host pid=${client.pid}: ${why}`);
+    void client.dispose();
   }
 }
 
@@ -527,6 +581,7 @@ export class SessionRuntime {
   readonly #transport: SharedTransport;
   readonly #ownsTransport: boolean;
   readonly #onIdle?: () => void;
+  readonly #logger: AgyLogger;
   #client?: AcpWorkerClient;
   #endpoint?: McpSessionEndpoint;
   #activeAcpSessionId?: string;
@@ -536,6 +591,14 @@ export class SessionRuntime {
   #cachedPromptBaseline = 0;
   #inFlightPrompt?: Promise<AcpPromptResponse>;
   #inFlightTurnUsage?: InFlightTurnUsageState;
+  /**
+   * Abort listener kept armed across the gap where DSH executes the tool calls a step
+   * just yielded. Without it a user abort in that gap leaves the ACP prompt and the
+   * suspended MCP calls alive until the idle timer eventually reclaims them.
+   */
+  #gapAbort?: { signal: AbortSignal; listener: () => void };
+  /** Pending tool turns get exactly one idle grace period before the idle timer reclaims them. */
+  #pendingIdleSkipped = false;
 
   #busy = false;
   #lastUsedAt = Date.now();
@@ -550,6 +613,7 @@ export class SessionRuntime {
     mcpBridge: LoopbackMcpBridge;
     catalog: AgyModelCatalog;
     loadImage?: ImageBytesLoader;
+    logger?: AgyLogger;
   }) {
     this.id = opts.id;
     this.#transport = opts.transport ?? new SharedTransport();
@@ -559,6 +623,7 @@ export class SessionRuntime {
     this.#mcpBridge = opts.mcpBridge;
     this.#catalog = opts.catalog;
     this.#loadImage = opts.loadImage;
+    this.#logger = opts.logger ?? noopLogger;
   }
 
   get busy(): boolean {
@@ -590,7 +655,7 @@ export class SessionRuntime {
     const cfg = this.#getConfig();
     const client = await this.#ensureClient(cfg);
     const caps = await client.start();
-    await this.#ensureCatalog(client, cfg);
+    await this.#ensureCatalog(cfg);
     this.#scheduleIdleTimer(cfg.idleTtlMs);
     return caps;
   }
@@ -602,6 +667,8 @@ export class SessionRuntime {
 
     this.#clearIdleTimer();
     this.#busy = true;
+    this.#disarmGapAbort();
+    this.#pendingIdleSkipped = false;
     const now = Date.now();
     // Cloud Code implicit prompt caches on warm ACP sessions routinely survive 15–55 minutes.
     // Clearing at 4.5 minutes caused irreversible `uncachedInputTokens` spikes on step 1 of resumed loops.
@@ -617,7 +684,7 @@ export class SessionRuntime {
     const systemPrompt = extractSystemPrompt(options.messages, options.system);
 
     try {
-      const client = await this.#ensureClient(cfg);
+      let client = await this.#ensureClient(cfg);
 
       const isEphemeral = options.purpose === 'ephemeral';
       const pendingIds = this.#endpoint?.getDispatchedCallIds() ?? new Set<string>();
@@ -657,26 +724,22 @@ export class SessionRuntime {
           : syncPlan.kind === 'warm-incremental' && !this.#activeAcpSessionId
             ? priorWarmSessionId
             : undefined;
-      let resumedAfterClosingToolTail = false;
       if (reloadSessionId && client.capabilities?.loadSession) {
         try {
           const resumeDbPath = resolveAgyConversationDbPath(reloadSessionId);
           if (fs.existsSync(resumeDbPath)) {
             await waitForSqliteWalClear(resumeDbPath);
-            const repair = repairAgyConversationDbTail({
-              dbPath: resumeDbPath,
-              sessionId: reloadSessionId,
-            });
-            resumedAfterClosingToolTail = repair.appendedClosingStep;
-            if (repair.repaired && repair.remainingSteps === 0) {
-              throw new Error('Repaired session has zero remaining steps');
-            }
           }
           await client.loadSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
           this.#activeAcpSessionId = reloadSessionId;
           this.#activeRawModelId = undefined;
           resumed = true;
-        } catch {
+        } catch (error) {
+          // An existing trajectory is never patched in place. Fall back to a clean cold
+          // rebuild (fresh session + history conversion) and say why.
+          this.#logger.warn(
+            `ACP session ${reloadSessionId} could not be resumed (${redactSensitive(error instanceof Error ? error.message : String(error))}); falling back to cold rebuild`,
+          );
           // Even a timed-out load may have received the URL. Revoke it before trajectory rebuild.
           endpoint.dispose();
           this.#endpoint = undefined;
@@ -685,8 +748,8 @@ export class SessionRuntime {
         }
       }
       const queue = new AsyncEventQueue<TurnQueueEvent>();
-      const detachBatch = endpoint.onNextBatch((calls) => {
-        queue.push({ kind: 'tool-batch', calls });
+      const detachStaged = endpoint.onStagedCalls(() => {
+        queue.push({ kind: 'tool-staged' });
       });
 
       const callbacks: AcpStreamCallbacks = {
@@ -703,16 +766,21 @@ export class SessionRuntime {
         },
       };
 
+      let cancelSent = false;
       const onAbort = () => {
         const reason =
           options.signal?.reason instanceof Error
             ? options.signal.reason
             : new Error(String(options.signal?.reason ?? 'Request aborted'));
         if (this.#activeAcpSessionId) {
+          cancelSent = true;
           client.cancelPrompt(this.#activeAcpSessionId);
         }
         endpoint.cancelAllPending(reason.message);
-        queue.push({ kind: 'aborted', reason });
+        queue.push({
+          kind: 'aborted',
+          reason: new LlmError(`Antigravity turn aborted: ${reason.message}`, 'ABORTED', { cause: reason }),
+        });
       };
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -731,13 +799,17 @@ export class SessionRuntime {
               loadImage: this.#loadImage,
               signal: options.signal,
             });
+            // Only calls DSH was actually handed can take a result; anything else means the
+            // call was never claimed or its HTTP client already left, and must not pass silently.
+            if (endpoint.resolveToolCall(res.toolCallId, { content, isError: res.isError }) !== 'resolved') {
+              this.#logger.warn(
+                `tool result for ${res.toolCallId} could not be delivered: the call is no longer claimed by this session`,
+              );
+              continue;
+            }
             for (const item of content) {
               resolvedChars += item.type === 'text' ? item.text.length : 1024;
             }
-            endpoint.resolveToolCall(res.toolCallId, {
-              content,
-              isError: res.isError,
-            });
           }
           if (this.#inFlightTurnUsage) {
             this.#inFlightTurnUsage.pendingInputDeltaTokens = Math.max(
@@ -776,28 +848,17 @@ export class SessionRuntime {
           const incremental = this.#activeAcpSessionId && (
             syncPlan.kind === 'warm-incremental' || (syncPlan.kind === 'resume-incremental' && resumed)
           );
-          const fresh = incremental ? undefined : await this.#openFreshSession(client, endpoint, cfg);
+          const fresh = incremental ? undefined : await this.#openFreshSession(cfg);
+          // A retired host may have been replaced under us while opening the session.
+          client = this.#client!;
           targetRawModelId = await this.#selectModel(client, options, cfg, fresh);
           if (incremental) {
             restoreBaselineFromAnchor(this.#activeAcpSessionId!);
-            let effectiveTail = syncPlan.tailMessages;
-            if (
-              syncPlan.kind === 'resume-incremental' &&
-              syncPlan.anchorHadToolCalls &&
-              resumedAfterClosingToolTail
-            ) {
-              let firstNonTool = 0;
-              while (firstNonTool < effectiveTail.length && effectiveTail[firstNonTool]!.role === 'tool') {
-                firstNonTool++;
-              }
-              effectiveTail = effectiveTail.slice(firstNonTool);
-            }
             promptParts = await buildIncrementalPromptParts({
-              tailMessages: effectiveTail,
+              tailMessages: syncPlan.tailMessages,
               priorSystemPrompt: syncPlan.priorSystemPrompt,
               loadImage: this.#loadImage,
               signal: options.signal,
-              nativeAudioModel: isNativeAudioAgyModel(options.model),
             });
             if (resumed && options.purpose !== 'compaction' && !isEphemeral) {
               const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames ?? false);
@@ -854,7 +915,6 @@ export class SessionRuntime {
                 priorSystemPrompt,
                 loadImage: this.#loadImage,
                 signal: options.signal,
-                nativeAudioModel: isNativeAudioAgyModel(options.model),
               });
               if (options.purpose !== 'compaction') {
                 const routing = formatHarnessGuidelines(
@@ -870,7 +930,6 @@ export class SessionRuntime {
                 bridgeToolNames: routingBridgeToolNames,
                 loadImage: this.#loadImage,
                 signal: options.signal,
-                nativeAudioModel: isNativeAudioAgyModel(options.model),
               });
             }
           }
@@ -908,10 +967,6 @@ export class SessionRuntime {
         let stepThoughtChars = 0;
         let hasVisibleText = false;
         let pendingLeadingWhitespace = '';
-        let emptyOutputRetries = 0;
-        let accumulatedRetryOutputTokens = 0;
-        let accumulatedRetryReasoningTokens = 0;
-        let lastEmptyAttemptUsage: TokenUsage | undefined;
         let openBlock:
           | { index: number; type: 'reasoning' | 'text'; text: string }
           | undefined;
@@ -956,6 +1011,37 @@ export class SessionRuntime {
             this.#lastHistoryPrefixDigest = historyPrefixDigest;
           }
           return { response: meta };
+        };
+
+        /** DSH tool-call blocks for calls this step just claimed from the mailbox. */
+        const emitToolCallBlocks = async function* (
+          calls: readonly PendingMcpToolCall[],
+        ): AsyncGenerator<StreamChunk> {
+          const closed = closeOpenBlock();
+          if (closed) yield closed;
+          for (const call of calls) {
+            const idx = nextBlockIndex++;
+            const callId = ToolCallId(call.toolCallId);
+            stepOutputChars += call.toolName.length + call.argumentsJson.length;
+            yield { type: 'block-start', index: idx, blockType: 'tool-call' };
+            yield {
+              type: 'tool-call-delta',
+              index: idx,
+              id: callId,
+              name: call.toolName,
+              argumentsDelta: call.argumentsJson,
+            };
+            yield {
+              type: 'block-end',
+              index: idx,
+              block: {
+                type: 'tool-call',
+                id: callId,
+                name: call.toolName,
+                arguments: call.argumentsJson,
+              },
+            };
+          }
         };
 
         while (true) {
@@ -1005,34 +1091,18 @@ export class SessionRuntime {
             continue;
           }
 
-          if (ev.kind === 'tool-batch') {
-            pendingLeadingWhitespace = '';
-            const closed = closeOpenBlock();
-            if (closed) yield closed;
-
-            for (const call of ev.calls) {
-              const idx = nextBlockIndex++;
-              const callId = ToolCallId(call.toolCallId);
-              stepOutputChars += call.toolName.length + call.argumentsJson.length;
-              yield { type: 'block-start', index: idx, blockType: 'tool-call' };
-              yield {
-                type: 'tool-call-delta',
-                index: idx,
-                id: callId,
-                name: call.toolName,
-                argumentsDelta: call.argumentsJson,
-              };
-              yield {
-                type: 'block-end',
-                index: idx,
-                block: {
-                  type: 'tool-call',
-                  id: callId,
-                  name: call.toolName,
-                  arguments: call.argumentsJson,
-                },
-              };
+          if (ev.kind === 'tool-staged') {
+            // Claim everything agy has staged so far. A call that arrived while the previous
+            // step was being yielded is still staged here: it joins this step instead of
+            // being lost, and only what we yield below becomes "dispatched" to DSH.
+            const batch = endpoint.claimStagedCalls();
+            if (batch.length === 0) continue;
+            yield* emitToolCallBlocks(batch);
+            // Stragglers that landed while the blocks above were streaming join the same step.
+            for (let late = endpoint.claimStagedCalls(); late.length > 0; late = endpoint.claimStagedCalls()) {
+              yield* emitToolCallBlocks(late);
             }
+            pendingLeadingWhitespace = '';
 
             const turnUsage = this.#inFlightTurnUsage;
             if (turnUsage) {
@@ -1112,86 +1182,43 @@ export class SessionRuntime {
             );
             if (usage) {
               this.#cachedPromptBaseline = nextCachedPromptBaseline;
+              yield { type: 'usage', usage };
             }
 
-            // Upstream Gemini occasionally concludes a heavy multi-step tool loop with reasoning
-            // followed only by "\n" or "" (`stopReason: 'end_turn'`). `agy`'s built-in empty-output
-            // check only catches zero-length strings, letting "\n" slip through and swallowing the
-            // user-visible reply. Automatically nudge the exact same warm ACP session to emit the
-            // actual final answer before closing the turn.
-            const canContinueEmptyOutput =
-              !hasVisibleText &&
-              ev.response.stopReason !== 'max_tokens' &&
-              ev.response.stopReason !== 'cancelled' &&
-              emptyOutputRetries < MAX_EMPTY_OUTPUT_RETRIES &&
-              !options.signal?.aborted &&
-              Boolean(this.#activeAcpSessionId) &&
-              client.alive;
-
-            if (canContinueEmptyOutput) {
-              pendingLeadingWhitespace = '';
-              if (usage) {
-                accumulatedRetryOutputTokens += usage.outputTokens;
-                accumulatedRetryReasoningTokens += usage.reasoningTokens ?? 0;
-                lastEmptyAttemptUsage = usage;
-              }
-              emptyOutputRetries += 1;
-              stepOutputChars = 0;
-              stepThoughtChars = 0;
-
-              const continuationParts: AcpPromptPart[] = [
-                {
-                  type: 'text',
-                  text: 'Your previous response contained no visible text output (empty or whitespace only). Provide your complete response directly now without repeating completed tool calls.',
-                },
-              ];
-              const retryTurnUsage = createInFlightTurnUsageState();
-              retryTurnUsage.estimatedPrevTotalTokens = this.#cachedPromptBaseline;
-              retryTurnUsage.pendingInputDeltaTokens = estimatePromptPartsTokens(continuationParts);
-              this.#inFlightTurnUsage = retryTurnUsage;
-
-              const retryPromise = client.prompt(
-                this.#activeAcpSessionId!,
-                continuationParts,
-                cfg.requestTimeoutMs > 0 ? cfg.requestTimeoutMs : undefined,
+            // Report the terminal outcome exactly as agy produced it. Nothing here retries or
+            // hides: an empty reply is DSH's `EMPTY_RESPONSE` (its retry policy decides what
+            // happens next), a cancelled turn is `aborted`, anything unknown is an error.
+            const stopReason = ev.response.stopReason;
+            if (stopReason === 'cancelled') {
+              throw new LlmError('Antigravity cancelled the turn', 'ABORTED');
+            }
+            if (stopReason === 'refusal') {
+              throw new LlmError(
+                'Antigravity refused to answer this request (stopReason "refusal")',
+                'CONTENT_REFUSED',
               );
-              this.#inFlightPrompt = retryPromise;
-              retryPromise.then(
-                () => {
-                  if (this.#inFlightPrompt === retryPromise) {
-                    this.#inFlightPrompt = undefined;
-                  }
-                },
-                () => {
-                  if (this.#inFlightPrompt === retryPromise) {
-                    this.#inFlightPrompt = undefined;
-                  }
-                },
+            }
+            if (stopReason !== 'end_turn' && stopReason !== 'max_tokens') {
+              throw new LlmError(
+                `Antigravity returned an unsupported stopReason "${String(stopReason)}"`,
+                'INVALID_RESPONSE',
               );
-              this.#attachPromptCompletion(retryPromise, queue);
-              continue;
+            }
+            if (!hasVisibleText && stopReason === 'end_turn') {
+              throw new LlmError(
+                'Antigravity finished the turn without any visible text (empty or whitespace-only response)',
+                EMPTY_RESPONSE_CODE,
+              );
             }
 
             pendingLeadingWhitespace = '';
-            const finalUsage = mergeContinuationUsage(
-              usage,
-              accumulatedRetryOutputTokens,
-              accumulatedRetryReasoningTokens,
-              lastEmptyAttemptUsage,
-            );
-            if (finalUsage) {
-              yield { type: 'usage', usage: finalUsage };
-            }
-
-            const stopReason =
-              ev.response.stopReason === 'max_tokens'
-                ? ({ kind: 'max-tokens' } as const)
-                : ({ kind: 'stop' } as const);
-
             delivered = true;
             yield {
               type: 'finish',
-              reason: stopReason,
+              reason:
+                stopReason === 'max_tokens'
+                  ? ({ kind: 'max-tokens' } as const)
+                  : ({ kind: 'stop' } as const),
               replayState: buildReplayEnvelope(),
             };
             queue.close();
@@ -1215,7 +1242,7 @@ export class SessionRuntime {
         }
       } finally {
         options.signal?.removeEventListener('abort', onAbort);
-        detachBatch();
+        detachStaged();
         queue.close();
         if (this.#activeAcpSessionId) client.setStreamCallbacks(this.#activeAcpSessionId);
         if (
@@ -1225,7 +1252,10 @@ export class SessionRuntime {
         ) {
           endpoint.dispose();
           this.#endpoint = undefined;
-          await this.#abortInFlightTurn(true);
+          await this.#abortInFlightTurn(true, cancelSent);
+        } else {
+          // The step handed tool calls to DSH; keep listening for an abort while DSH runs them.
+          this.#armGapAbort(options.signal, endpoint);
         }
       }
     } finally {
@@ -1241,25 +1271,46 @@ export class SessionRuntime {
     this.#endpoint = undefined;
     this.#inFlightTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
+    this.#disarmGapAbort();
     const sessionId = this.#activeAcpSessionId;
     this.#clearActiveSessionState();
     const client = this.#client;
     this.#client = undefined;
     if (sessionId) await client?.closeSession(sessionId);
+    this.#transport.unbind(this);
     if (this.#ownsTransport) await this.#transport.dispose();
   }
 
   async #ensureClient(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
+    const mine = this.#client;
+    if (mine?.alive && this.#activeAcpSessionId) {
+      // A session already running keeps finishing on its host, even once that host is
+      // retired (its binary was replaced): only a brand-new ACP session needs a host that
+      // can still spawn workers, and that move happens in #createSessionOnUsableHost.
+      this.#transport.probeAndRetire(mine);
+      return mine;
+    }
     const client = await this.#transport.get(cfg);
     if (client !== this.#client) {
-      this.#endpoint?.dispose();
-      this.#endpoint = undefined;
-      this.#clearActiveSessionState();
-      this.#inFlightPrompt = undefined;
-      this.#inFlightTurnUsage = undefined;
-      this.#client = client;
+      this.#switchClient(client);
     }
     return client;
+  }
+
+  /** Drop every piece of state tied to the previous host and bind this runtime to `client`. */
+  #switchClient(client: AcpWorkerClient): void {
+    const previous = this.#client;
+    if (previous === client) return;
+    this.#logger.info(
+      `ACP session ${this.id} moves from agy host pid=${previous?.pid ?? '-'} to pid=${client.pid}`,
+    );
+    this.#endpoint?.dispose();
+    this.#endpoint = undefined;
+    this.#clearActiveSessionState();
+    this.#inFlightPrompt = undefined;
+    this.#inFlightTurnUsage = undefined;
+    this.#client = client;
+    this.#transport.bind(this, client);
   }
 
   async #ensureEndpoint(cfg: ResolvedAgyAcpConfig): Promise<McpSessionEndpoint> {
@@ -1268,32 +1319,68 @@ export class SessionRuntime {
       maxToolOutputBytes: cfg.maxToolOutputBytes,
       batchWindowMs: cfg.batchWindowMs,
     });
+    this.#endpoint.onClaimedCallLost = (call, reason) => {
+      // agy no longer waits for this call's result. The claimed set shrinks, so the next
+      // step's sync plan adapts on its own; the loss is logged, never silently absorbed.
+      this.#logger.warn(
+        `ACP session ${this.id}: tool call ${call.toolCallId} (${call.toolName}) was claimed by DSH but ${reason}`,
+      );
+    };
     return this.#endpoint;
   }
 
-  async #openFreshSession(
-    client: AcpWorkerClient,
-    endpoint: McpSessionEndpoint,
-    cfg: ResolvedAgyAcpConfig,
-  ): Promise<AcpNewSessionResult> {
+  async #openFreshSession(cfg: ResolvedAgyAcpConfig): Promise<AcpNewSessionResult> {
     if (this.#activeAcpSessionId) {
-      await client.closeSession(this.#activeAcpSessionId);
+      await this.#client!.closeSession(this.#activeAcpSessionId);
       this.#clearActiveSessionState();
     }
-
-    const created = await client.createSession({
-      endpoint,
-      cwd: cfg.workingDirectory,
-    });
-
+    // A host switch disposes the endpoint along with the old session state; always hand
+    // `session/new` the endpoint that is current *after* the switch.
+    const { created } = await this.#createSessionOnUsableHost(
+      cfg,
+      async () => (this.#endpoint ??= await this.#ensureEndpoint(cfg)),
+      true,
+    );
     this.#activeAcpSessionId = created.sessionId;
     this.#activeRawModelId = created.currentModelId;
     return created;
   }
 
-  async #ensureCatalog(client: AcpWorkerClient, cfg: ResolvedAgyAcpConfig): Promise<void> {
+  /**
+   * `session/new` on a host that can still spawn workers. A stale host is retired before
+   * the call; if it still fails with `-32603 fork/exec` the (side-effect-free) call is
+   * retried exactly once on a fresh host. `session/prompt` is never retried.
+   */
+  async #createSessionOnUsableHost(
+    cfg: ResolvedAgyAcpConfig,
+    endpoint: () => Promise<McpSessionEndpoint | undefined>,
+    rebind: boolean,
+  ): Promise<{ client: AcpWorkerClient; created: AcpNewSessionResult }> {
+    let client = this.#client!;
+    if (this.#transport.probeAndRetire(client)) {
+      client = await this.#transport.get(cfg);
+      if (rebind) this.#switchClient(client);
+    }
+    try {
+      return { client, created: await client.createSession({ endpoint: await endpoint(), cwd: cfg.workingDirectory }) };
+    } catch (error) {
+      if (!isStaleHostSpawnError(error)) throw error;
+      this.#transport.retire(
+        client,
+        `session/new failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
+      );
+      const fresh = await this.#transport.get(cfg);
+      if (rebind) this.#switchClient(fresh);
+      this.#logger.warn(
+        `ACP session ${this.id}: retried session/new once on fresh agy host pid=${fresh.pid} after -32603 fork/exec`,
+      );
+      return { client: fresh, created: await fresh.createSession({ endpoint: await endpoint(), cwd: cfg.workingDirectory }) };
+    }
+  }
+
+  async #ensureCatalog(cfg: ResolvedAgyAcpConfig): Promise<void> {
     if (this.#catalog.snapshot?.rawModels.length) return;
-    const probe = await client.createSession({ cwd: cfg.workingDirectory });
+    const { client, created: probe } = await this.#createSessionOnUsableHost(cfg, async () => undefined, false);
     try {
       if (probe.availableModels.length) this.#catalog.update(probe.availableModels, probe.tier);
     } finally {
@@ -1311,7 +1398,7 @@ export class SessionRuntime {
     if (!sessionId) throw new Error('Cannot select a model without an active ACP session');
     // Fresh data overrides the shared cache, even if empty. Never probe twice.
     if (fresh) this.#catalog.update(fresh.availableModels, fresh.tier);
-    else await this.#ensureCatalog(client, cfg);
+    else await this.#ensureCatalog(cfg);
     const snapshot = this.#catalog.snapshot;
     if (!snapshot?.rawModels.length) {
       throw new Error('dsh-agy-native: agy returned an empty model catalog; cannot verify the requested model.');
@@ -1329,14 +1416,17 @@ export class SessionRuntime {
     return targetRawModelId;
   }
 
-  async #abortInFlightTurn(closeExistingSession: boolean): Promise<void> {
+  async #abortInFlightTurn(closeExistingSession: boolean, cancelAlreadySent = false): Promise<void> {
     let settledInTime = true;
     const inFlight = this.#inFlightPrompt;
     if (inFlight && this.#activeAcpSessionId && this.#client?.alive) {
       settledInTime = false;
       // Signal session/cancel BEFORE rejecting suspended MCP calls so `agy` exits with
       // `stopReason: 'cancelled'` instead of triggering an extra LLM retry round-trip.
-      this.#client.cancelPrompt(this.#activeAcpSessionId);
+      if (!cancelAlreadySent) {
+        this.#logger.info(`ACP session ${this.id}: cancelling in-flight turn (session/cancel)`);
+        this.#client.cancelPrompt(this.#activeAcpSessionId);
+      }
       this.#endpoint?.cancelAllPending('Turn superseded');
       await Promise.race([
         inFlight.then(
@@ -1352,6 +1442,9 @@ export class SessionRuntime {
           timer.unref?.();
         }),
       ]);
+      if (!settledInTime) {
+        this.#logger.warn(`ACP session ${this.id}: prompt did not settle within 5s of session/cancel; closing it anyway`);
+      }
     } else {
       this.#endpoint?.cancelAllPending('Turn superseded');
     }
@@ -1362,7 +1455,39 @@ export class SessionRuntime {
         await this.#client.closeSession(this.#activeAcpSessionId);
       }
       this.#clearActiveSessionState();
+      this.#disarmGapAbort();
     }
+  }
+
+  /**
+   * Keep watching `signal` while DSH executes the tool calls a step just yielded. An abort
+   * in that gap must still reach the suspended ACP turn; nothing else would ever deliver it.
+   */
+  #armGapAbort(signal: AbortSignal | undefined, endpoint: McpSessionEndpoint): void {
+    if (!signal || signal.aborted || endpoint.claimedCount === 0) return;
+    const listener = () => {
+      this.#gapAbort = undefined;
+      const reason =
+        signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'Request aborted'));
+      this.#logger.info(
+        `ACP session ${this.id}: abort arrived while DSH was executing tool calls (${reason.message}); cancelling the suspended turn`,
+      );
+      void this.#abortInFlightTurn(true).then(() => {
+        if (this.#endpoint === endpoint) {
+          endpoint.dispose();
+          this.#endpoint = undefined;
+        }
+      });
+    };
+    this.#gapAbort = { signal, listener };
+    signal.addEventListener('abort', listener, { once: true });
+  }
+
+  #disarmGapAbort(): void {
+    const armed = this.#gapAbort;
+    if (!armed) return;
+    this.#gapAbort = undefined;
+    armed.signal.removeEventListener('abort', armed.listener);
   }
 
   #clearActiveSessionState(): void {
@@ -1392,12 +1517,24 @@ export class SessionRuntime {
     this.#clearIdleTimer();
     if (idleTtlMs <= 0) return;
     this.#idleTimer = setTimeout(() => {
-      if (!this.#busy && !this.hasPendingToolTurn) {
-        this.#onIdle?.();
-        void this.dispose();
-      } else {
+      if (this.#busy) {
         this.#scheduleIdleTimer(idleTtlMs);
+        return;
       }
+      if (this.hasPendingToolTurn && !this.#pendingIdleSkipped) {
+        // DSH is still executing the tool calls we handed it: grant one full extra idle
+        // period, after which a turn whose results never came back counts as abandoned.
+        this.#pendingIdleSkipped = true;
+        this.#scheduleIdleTimer(idleTtlMs);
+        return;
+      }
+      if (this.hasPendingToolTurn) {
+        this.#logger.warn(
+          `ACP session ${this.id}: tool results never arrived within ${idleTtlMs * 2}ms; reclaiming the suspended turn`,
+        );
+      }
+      this.#onIdle?.();
+      void this.dispose();
     }, idleTtlMs);
     this.#idleTimer.unref?.();
   }
@@ -1415,18 +1552,34 @@ interface AgyPoolOptions {
   mcpBridge: LoopbackMcpBridge;
   catalog: AgyModelCatalog;
   loadImage?: ImageBytesLoader;
+  logger?: AgyLogger;
+  /** Replace the host-staleness probe so tests can simulate a replaced binary. */
+  hostStaleReasonProbe?: HostStaleReasonProbe;
+  /**
+   * Grace period before the shared host is closed once no session remains
+   * (default 15s; 0 closes immediately). Keeps back-to-back requests from thrashing.
+   */
+  transportIdleGraceMs?: number;
 }
+
+const DEFAULT_TRANSPORT_IDLE_GRACE_MS = 15_000;
 
 /** Multiplex independent DSH conversations over one long-lived ACP connection. */
 export class AgyWorkerPool {
   readonly #sessions = new Map<string | symbol, SessionRuntime>();
-  #transport = new SharedTransport();
   readonly #locks = new Map<SessionRuntime, Promise<void>>();
   readonly #opts: AgyPoolOptions;
   #probe?: Promise<void>;
+  #transport: SharedTransport;
+  #transportIdleTimer?: NodeJS.Timeout;
+  readonly #logger: AgyLogger;
+  readonly #transportIdleGraceMs: number;
 
   constructor(opts: AgyPoolOptions) {
     this.#opts = opts;
+    this.#logger = opts.logger ?? noopLogger;
+    this.#transportIdleGraceMs = opts.transportIdleGraceMs ?? DEFAULT_TRANSPORT_IDLE_GRACE_MS;
+    this.#transport = this.#makeTransport();
   }
 
   async ensureCatalogLoaded(): Promise<void> {
@@ -1434,17 +1587,86 @@ export class AgyWorkerPool {
     return this.#probe ??= this.#probeCatalog().finally(() => { this.#probe = undefined; });
   }
 
+  #makeTransport(): SharedTransport {
+    return new SharedTransport({ logger: this.#logger, staleProbe: this.#opts.hostStaleReasonProbe });
+  }
+
   async #probeCatalog(): Promise<void> {
+    this.#clearTransportIdleTimer();
     const probe = new SessionRuntime({ ...this.#opts, transport: this.#transport, id: 'catalog' });
     try {
       await probe.probeCatalog();
     } finally {
       await probe.dispose();
+      this.#scheduleTransportIdleExit();
     }
   }
 
+  /**
+   * Close the shared host once no session is left, after a short grace period. Sessions
+   * own their idle lifetime; the host itself is worthless without them.
+   */
+  #scheduleTransportIdleExit(): void {
+    if (this.#transportIdleTimer || this.#sessions.size > 0 || this.#probe) return;
+    this.#transportIdleTimer = setTimeout(() => {
+      this.#transportIdleTimer = undefined;
+      if (this.#sessions.size > 0 || this.#probe) return;
+      const idle = this.#transport;
+      this.#transport = this.#makeTransport();
+      this.#logger.info(`no ACP session left; closing the idle agy host after ${this.#transportIdleGraceMs}ms`);
+      void idle.dispose();
+    }, this.#transportIdleGraceMs);
+    this.#transportIdleTimer.unref?.();
+  }
+
+  #clearTransportIdleTimer(): void {
+    if (this.#transportIdleTimer) {
+      clearTimeout(this.#transportIdleTimer);
+      this.#transportIdleTimer = undefined;
+    }
+  }
+
+  /** Wait for the slot's previous turn, but leave the queue at once when `signal` aborts. */
+  #awaitTurnOrAbort(previous: Promise<void> | undefined, signal: AbortSignal | undefined): Promise<void> {
+    if (!previous) {
+      signal?.throwIfAborted();
+      return Promise.resolve();
+    }
+    if (!signal) return previous;
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        signal.removeEventListener('abort', onAbort);
+        reject(
+          new LlmError(
+            `Antigravity turn aborted while queued behind another turn: ${String(signal.reason ?? 'aborted')}`,
+            'ABORTED',
+          ),
+        );
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      previous.then(
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
   async *stream(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
-    if (options.signal?.aborted) throw options.signal.reason;
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new LlmError('Antigravity turn aborted before start', 'ABORTED');
+    }
     const existingSlot = options.sessionId
       ? this.#sessions.get(String(options.sessionId))
       : undefined;
@@ -1471,9 +1693,15 @@ export class AgyWorkerPool {
     }
     let slot = this.#sessions.get(key);
     if (!slot) {
+      this.#clearTransportIdleTimer();
       slot = new SessionRuntime({
-        ...this.#opts, transport: this.#transport, id: String(key),
-        onIdle: () => { this.#sessions.delete(key); },
+        ...this.#opts,
+        transport: this.#transport,
+        id: String(key),
+        onIdle: () => {
+          this.#sessions.delete(key);
+          this.#scheduleTransportIdleExit();
+        },
       });
       this.#sessions.set(key, slot);
     }
@@ -1481,7 +1709,13 @@ export class AgyWorkerPool {
     let release!: () => void;
     const lock = new Promise<void>(resolve => { release = resolve; });
     this.#locks.set(slot, lock);
-    await previous;
+    try {
+      await this.#awaitTurnOrAbort(previous, options.signal);
+    } catch (error) {
+      release();
+      if (this.#locks.get(slot) === lock) this.#locks.delete(slot);
+      throw error;
+    }
     try {
       yield* slot.streamTurn(options);
     } finally {
@@ -1491,17 +1725,19 @@ export class AgyWorkerPool {
         if (typeof key === 'symbol' && !slot.hasPendingToolTurn) {
           this.#sessions.delete(key);
           await slot.dispose();
+          this.#scheduleTransportIdleExit();
         }
       }
     }
   }
 
   async dispose(): Promise<void> {
+    this.#clearTransportIdleTimer();
     await Promise.allSettled([...this.#sessions.values()].map(slot => slot.dispose()));
     this.#sessions.clear();
     await this.#transport.dispose();
     // The host can restart this adapter instance after disposal. Reopen lazily on first use.
-    this.#transport = new SharedTransport();
+    this.#transport = this.#makeTransport();
   }
 }
 

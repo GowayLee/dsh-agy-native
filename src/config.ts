@@ -30,13 +30,6 @@ export const Config = z.object({
     .default('')
     .volatile()
     .description('Optional working directory passed to `agy acp` (leave empty to use an isolated temp directory).'),
-  poolSize: z
-    .natural()
-    .min(1)
-    .max(64)
-    .volatile()
-    .hidden()
-    .description('Deprecated: sessions are multiplexed over one ACP transport without a slot cap.'),
   idleMinutes: z
     .natural()
     .min(0)
@@ -84,11 +77,6 @@ export const Config = z.object({
     .default(true)
     .volatile()
     .description('Attempt lossless ACP `session/load` recovery across worker restarts before falling back to structured transcript replay.'),
-  forwardContextUpdates: z
-    .boolean()
-    .volatile()
-    .hidden()
-    .description('Deprecated: prefix mutations now rebuild cleanly while in-history updates append at the tail.'),
 });
 
 export type RawPluginConfig = Record<string, unknown>;
@@ -130,7 +118,6 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
       ? Math.round(rawMaxContextWindow)
       : DEFAULT_MAX_CONTEXT_WINDOW;
   const resumeSessions = plain.resumeSessions !== false;
-  const cacheDir = typeof plain.cacheDir === 'string' ? plain.cacheDir : undefined;
 
   return {
     providerId,
@@ -144,6 +131,5 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
     maxToolOutputBytes,
     maxContextWindow,
     resumeSessions,
-    cacheDir,
   };
 }

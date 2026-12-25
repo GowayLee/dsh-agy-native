@@ -1,5 +1,3 @@
-import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-
 /** Recognized reasoning effort levels in ascending order of compute effort. */
 export const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'extra', 'xhigh', 'max'] as const;
 export type AgyEffortSlug = (typeof EFFORT_ORDER)[number];
@@ -127,8 +125,6 @@ export interface ResolvedAgyAcpConfig {
   providerName: string;
   agyPath?: string;
   workingDirectory?: string;
-  /** @deprecated Session concurrency is no longer capped by the adapter. */
-  poolSize?: number;
   idleTtlMs: number;
   batchWindowMs: number;
   startupTimeoutMs: number;
@@ -136,29 +132,4 @@ export interface ResolvedAgyAcpConfig {
   maxToolOutputBytes: number;
   maxContextWindow: number;
   resumeSessions: boolean;
-  cacheDir?: string;
-}
-
-/** Diagnostic report produced by `runDoctor()`. */
-export interface AgyDoctorReport {
-  ok: boolean;
-  agyPath?: string;
-  agyVersion?: string;
-  stateDir: string;
-  stateDirWritable: boolean;
-  protocolVersion?: number;
-  capabilities?: {
-    image: boolean;
-    loadSession: boolean;
-    systemPromptAppend: boolean;
-  };
-  tier?: AcpSubscriptionTier;
-  rawModelCount: number;
-  familyModels: Array<{
-    id: string;
-    name: string;
-    efforts: ReasoningEffortId[];
-    defaultEffort?: ReasoningEffortId;
-  }>;
-  error?: string;
 }

@@ -7,7 +7,8 @@ import {
   INVALID_CREDENTIAL_CODE,
   QUOTA_EXCEEDED_CODE,
 } from '@deepseek-ai/dsh-llm';
-import { createSanitizedAgyEnv } from './binary.js';
+import { createSanitizedAgyEnv, hostExeMismatch } from './binary.js';
+import { redactSensitive, summarizeStderr } from './logging.js';
 import { MCP_SERVER_NAME, type McpSessionEndpoint } from './mcp-bridge.js';
 import type {
   AcpAvailableModel,
@@ -18,23 +19,6 @@ import type {
 
 const MAX_NDJSON_LINE_BYTES = 32 * 1024 * 1024; // 32 MiB (avoids 256 KiB model-catalog overflow)
 const MAX_STDERR_TAIL_CHARS = 4096;
-const NATIVE_MEDIA_READ_EXT_RE = /\.(?:wav|mp3|m4a|ogg|flac|aac|opus|webm|mp4|mov|mkv|avi)$/i;
-
-/** Strictly whitelist AGY's built-in `read_file` ONLY for native audio/video media files. */
-export function isAllowedNativeMediaRead(
-  toolName?: string,
-  rawInput?: Record<string, unknown>,
-): boolean {
-  if (toolName !== 'read_file' || !rawInput || typeof rawInput !== 'object') return false;
-  const candidate =
-    (typeof rawInput.Path === 'string' && rawInput.Path) ||
-    (typeof rawInput.path === 'string' && rawInput.path) ||
-    (typeof rawInput.file_path === 'string' && rawInput.file_path) ||
-    '';
-  const trimmed = candidate.trim();
-  if (!trimmed || trimmed.includes('\0')) return false;
-  return NATIVE_MEDIA_READ_EXT_RE.test(trimmed);
-}
 
 /**
  * Matches in-band upstream API failure banners emitted by `agy`'s internal `run.go` retry loop,
@@ -142,6 +126,8 @@ export class AcpWorkerClient {
   #closed = false;
   #closeError?: Error;
   #capabilities?: AcpAgentCapabilitiesSummary;
+  #agentVersion?: string;
+  #onFatalClose?: (error: Error, client: AcpWorkerClient) => void;
 
   readonly #sessions = new Map<string, {
     endpoint?: McpSessionEndpoint;
@@ -170,6 +156,32 @@ export class AcpWorkerClient {
   get alive(): boolean {
     return !this.#closed && this.#proc !== undefined && this.#proc.exitCode === null;
   }
+
+  /** Operating-system pid of the `agy acp` host, once spawned. */
+  get pid(): number | undefined {
+    return this.#proc?.pid;
+  }
+
+  /** `agentInfo.version` reported by `initialize` (e.g. `1.6.4`). */
+  get agentVersion(): string | undefined {
+    return this.#agentVersion;
+  }
+
+  /** Observe process-level fatal closes (crash, spawn failure) in addition to RPC rejection. */
+  set onFatalClose(handler: ((error: Error, client: AcpWorkerClient) => void) | undefined) {
+    this.#onFatalClose = handler;
+  }
+
+  /**
+   * Why this host can no longer serve *new* per-session workers, or `undefined` while it
+   * can. Distinct from `alive`: a host whose binary was replaced on disk keeps running
+   * for its existing sessions but fails every `session/new` with `-32603 fork/exec`.
+   */
+  get hostStaleReason(): string | undefined {
+    if (!this.alive || this.#proc?.pid === undefined) return 'host process is not running';
+    return hostExeMismatch({ pid: this.#proc.pid, agyPath: this.#agyPath });
+  }
+
 
   get capabilities(): AcpAgentCapabilitiesSummary | undefined {
     return this.#capabilities;
@@ -207,11 +219,9 @@ export class AcpWorkerClient {
     });
 
     proc.on('exit', (code, signal) => {
-      const detail = this.#stderrTail.trim();
-      const suffix = detail ? ` — stderr: ${detail.slice(-400)}` : '';
       this.#handleFatalClose(
         new Error(
-          `Antigravity CLI exited unexpectedly (code=${String(code)}, signal=${String(signal)})${suffix}`,
+          `Antigravity CLI exited unexpectedly (code=${String(code)}, signal=${String(signal)})${this.#stderrSuffix()}`,
         ),
       );
     });
@@ -233,7 +243,9 @@ export class AcpWorkerClient {
     )) as {
       protocolVersion?: number;
       agentCapabilities?: Record<string, unknown>;
+      agentInfo?: { version?: string };
     };
+    this.#agentVersion = initResult?.agentInfo?.version;
 
     const caps = initResult?.agentCapabilities ?? {};
     const promptCaps = (caps.promptCapabilities ?? {}) as Record<string, unknown>;
@@ -269,7 +281,7 @@ export class AcpWorkerClient {
     const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
 
     const antigravityMeta: Record<string, unknown> = {
-      enabledTools: ['read_file'],
+      enabledTools: [],
       eagerMcpServers: hasTools ? [MCP_SERVER_NAME] : [],
     };
 
@@ -317,7 +329,7 @@ export class AcpWorkerClient {
     const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
 
     const antigravityMeta: Record<string, unknown> = {
-      enabledTools: ['read_file'],
+      enabledTools: [],
       eagerMcpServers: hasTools ? [MCP_SERVER_NAME] : [],
     };
 
@@ -403,7 +415,9 @@ export class AcpWorkerClient {
   }
 
   async dispose(): Promise<void> {
-    this.#handleFatalClose(new Error('dsh-agy-native: worker disposed'));
+    // A deliberate shutdown closes every pending RPC the same way, but it is not an event
+    // worth logging: only unexpected exits reach `onFatalClose`.
+    this.#handleFatalClose(new Error('dsh-agy-native: worker disposed'), false);
     const proc = this.#proc;
     this.#proc = undefined;
     if (proc && proc.exitCode === null) {
@@ -466,11 +480,10 @@ export class AcpWorkerClient {
         toolCall?: { name?: string; rawInput?: Record<string, unknown> };
         options?: Array<{ kind?: string; optionId?: string }>;
       };
+      // Only tools this session registered on the DSH MCP bridge are ever approved; every
+      // other request (agy built-ins, ambient MCP servers) is rejected once.
       const allowed = Boolean(
-        session?.endpoint?.isAllowedPermissionRequest(
-          params.toolCall?.name,
-          params.toolCall?.rawInput,
-        ) || isAllowedNativeMediaRead(params.toolCall?.name, params.toolCall?.rawInput),
+        session?.endpoint?.isAllowedPermissionRequest(params.toolCall?.name, params.toolCall?.rawInput),
       );
       const desiredKind = allowed ? 'allow_once' : 'reject_once';
       const selected = params.options?.find((opt) => opt.kind === desiredKind);
@@ -541,8 +554,13 @@ export class AcpWorkerClient {
       if (!pending) return;
       this.#pendingRpcs.delete(msg.id);
       if (msg.error) {
-        const errMsg = msg.error.message || JSON.stringify(msg.error);
-        pending.reject(new Error(`ACP RPC error (${String(msg.error.code ?? 'unknown')}): ${errMsg}`));
+        const errMsg = redactSensitive(msg.error.message || JSON.stringify(msg.error));
+        pending.reject(
+          Object.assign(new Error(`ACP RPC error (${String(msg.error.code ?? 'unknown')}): ${errMsg}`), {
+            code: msg.error.code,
+            data: msg.error.data,
+          }),
+        );
       } else {
         pending.resolve(msg.result);
       }
@@ -586,7 +604,7 @@ export class AcpWorkerClient {
     this.#proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n');
   }
 
-  #handleFatalClose(error: Error): void {
+  #handleFatalClose(error: Error, fatal = true): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#closeError = error;
@@ -596,5 +614,11 @@ export class AcpWorkerClient {
       pending.reject(error);
     }
     this.#pendingRpcs.clear();
+    if (fatal) this.#onFatalClose?.(error, this);
+  }
+
+  #stderrSuffix(): string {
+    const summary = summarizeStderr(this.#stderrTail);
+    return summary ? ` — stderr: ${summary}` : '';
   }
 }

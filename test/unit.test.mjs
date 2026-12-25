@@ -29,13 +29,15 @@ import {
   encodeMcpToolName,
   estimateIntermediateStepUsage,
   formatHarnessGuidelines,
+  hostExeMismatch,
   hydrateAgyConversationDb,
   isAmbientContextMessage,
   isInBandStreamInterruptedNotice,
+  isStaleHostSpawnError,
   planSessionSync,
   plannerPayloadHasToolCalls,
   reconcileFinalStepUsage,
-  repairAgyConversationDbTail,
+
   resolveAgyAcpConfig,
   resolveAgyBinary,
   sanitizeMcpToolArguments,
@@ -82,6 +84,11 @@ test('createSanitizedAgyEnv strips ambient API keys to preserve subscription OAu
   assert.equal(clean.GOOGLE_API_KEY, undefined);
   assert.equal(clean.AGY_ADC_AUTH, undefined);
   assert.equal(clean.DSH_AGY_LOCAL_KEY, undefined);
+});
+
+test('createSanitizedAgyEnv always pins AGY_CLI_DISABLE_AUTO_UPDATE=true, even when the ambient env disables the pin', () => {
+  assert.equal(createSanitizedAgyEnv({}).AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+  assert.equal(createSanitizedAgyEnv({ AGY_CLI_DISABLE_AUTO_UPDATE: 'false' }).AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
 });
 
 test('resolveAgyBinary validates explicit path and rejects missing binary', () => {
@@ -193,7 +200,7 @@ test('truncateToolOutputUtf8 never splits multi-byte CJK characters', () => {
   assert.match(truncated, /Output truncated at 300 bytes/);
 });
 
-test('LoopbackMcpBridge enforces token auth and coalesces parallel tool calls into one batch', async () => {
+test('LoopbackMcpBridge enforces token auth; the mailbox coalesces calls, and only claimed calls take results', async () => {
   const bridge = new LoopbackMcpBridge();
   try {
     const endpoint = await bridge.createSessionEndpoint({
@@ -230,9 +237,10 @@ test('LoopbackMcpBridge enforces token auth and coalesces parallel tool calls in
     assert.equal(wrongRoute.status, 401);
     sibling.dispose();
 
-    // Send two concurrent tools/call requests within batchWindowMs
-    const batches = [];
-    endpoint.onNextBatch((batch) => batches.push(batch));
+    // Send two concurrent tools/call requests within batchWindowMs: both land as staged
+    // calls and wake the streaming step once.
+    const signals = [];
+    endpoint.onStagedCalls(() => signals.push(endpoint.claimStagedCalls()));
 
     const headers = Object.fromEntries(cfg.headers.map((h) => [h.name, h.value]));
     const callA = fetch(cfg.url, {
@@ -257,15 +265,21 @@ test('LoopbackMcpBridge enforces token auth and coalesces parallel tool calls in
     });
 
     await new Promise((r) => setTimeout(r, 60));
-    assert.equal(batches.length, 1, 'Expected both calls coalesced into a single batch');
-    assert.equal(batches[0].length, 2);
-    const itemA = batches[0].find((c) => c.toolName === 'read_a');
-    const itemB = batches[0].find((c) => c.toolName === 'read_b');
+    assert.equal(signals.length, 1, 'Expected both calls coalesced into a single wake-up');
+    assert.equal(signals[0].length, 2);
+    const itemA = signals[0].find((c) => c.toolName === 'read_a');
+    const itemB = signals[0].find((c) => c.toolName === 'read_b');
     assert.equal(itemA?.argumentsJson, '{"id":"1"}');
     assert.equal(itemB?.argumentsJson, '{"id":"2"}');
+    // Claimed = exactly what the streaming step handed to DSH; staged calls are not "dispatched".
+    assert.deepEqual([...endpoint.getDispatchedCallIds()].sort(), [itemA.toolCallId, itemB.toolCallId].sort());
+    assert.equal(endpoint.claimStagedCalls().length, 0, 'claiming is atomic: nothing left staged');
+    assert.equal(endpoint.resolveToolCall('never-claimed', { text: 'x' }), 'not-claimed');
 
-    endpoint.resolveToolCall(itemA.toolCallId, { text: 'RES_A' });
-    endpoint.resolveToolCall(itemB.toolCallId, { text: 'RES_B', isError: true });
+    assert.equal(endpoint.resolveToolCall(itemA.toolCallId, { text: 'RES_A' }), 'resolved');
+    assert.equal(endpoint.resolveToolCall(itemB.toolCallId, { text: 'RES_B', isError: true }), 'resolved');
+    assert.equal(endpoint.resolveToolCall(itemA.toolCallId, { text: 'again' }), 'not-claimed', 'a call resolves at most once');
+    assert.equal(endpoint.pendingCount, 0);
 
     const [resA, resB] = await Promise.all([callA.then((r) => r.json()), callB.then((r) => r.json())]);
     assert.equal(resA.result.content[0].text, 'RES_A');
@@ -523,7 +537,7 @@ test('workspace guidelines match the registered bridge names, including PTC-only
   setTools(['run_code']);
   const ptc = await prompt();
   assert.match(ptc, /mcp_dsh_run_code/);
-  assert.match(ptc, /exact DSH tool names in the supplied SDK/);
+  assert.doesNotMatch(ptc, /supplied SDK|read_file/, 'no DSH-SDK rule and no built-in read_file exception is injected');
   assert.match(ptc, /ambient MCP servers/);
   assert.match(ptc, /brain\//);
   assert.doesNotMatch(ptc, /issue_search/);
@@ -551,9 +565,53 @@ test('supportsProcessPerSession detects --process-per-session flag and falls bac
   try {
     assert.equal(await supportsProcessPerSession(modernBin), true);
     assert.equal(await supportsProcessPerSession(legacyBin), false);
+    // The answer is cached per binary file identity: overwriting the same path re-probes.
+    fs.writeFileSync(
+      modernBin,
+      '#!/usr/bin/env node\nconsole.log("  --stdio  Use stdio JSON-RPC transport");\nconsole.log("x");\n',
+      { mode: 0o755 },
+    );
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(modernBin, future, future);
+    assert.equal(await supportsProcessPerSession(modernBin), false, 'an in-place upgrade must invalidate the cached flag');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('hostExeMismatch reports only a running image that is an older incarnation of the on-disk binary (Linux)', () => {
+  const running = fs.realpathSync(process.execPath);
+  const base = path.basename(running);
+  assert.equal(hostExeMismatch({ pid: process.pid, agyPath: process.execPath }, 'linux'), undefined, 'same binary is not stale');
+  assert.equal(hostExeMismatch({ pid: process.pid, agyPath: process.execPath }, 'darwin'), undefined, 'non-Linux has no /proc probe');
+  assert.equal(hostExeMismatch({ pid: 0x7fffffff, agyPath: process.execPath }, 'linux'), undefined, 'unknown process is not stale');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-exe-'));
+  try {
+    // agy's updater renames the running file to `<name>.<ts>.old (deleted)`: the running
+    // basename starts with the on-disk basename. Simulate the reverse view from this process.
+    const older = path.join(dir, base.slice(0, -1));
+    fs.writeFileSync(older, '#!/bin/sh\n');
+    assert.match(
+      hostExeMismatch({ pid: process.pid, agyPath: older }, 'linux') ?? '',
+      /^host exe .* no longer matches on-disk .*$/,
+    );
+    // An unrelated executable (an interpreter running a script, as in the offline fake) is unknown, not stale.
+    const unrelated = path.join(dir, 'definitely-not-' + base);
+    fs.writeFileSync(unrelated, '#!/bin/sh\n');
+    assert.equal(hostExeMismatch({ pid: process.pid, agyPath: unrelated }, 'linux'), undefined);
+    assert.equal(hostExeMismatch({ pid: process.pid, agyPath: path.join(dir, 'missing') }, 'linux'), undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isStaleHostSpawnError matches only the -32603 fork/exec flavour of session/new failures', () => {
+  assert.equal(isStaleHostSpawnError(Object.assign(new Error('Failed to start a Antigravity process for the session: starting worker: fork/exec /home/u/.local/bin/agy.1.old: no such file or directory'), { code: -32603 })), true);
+  assert.equal(isStaleHostSpawnError(Object.assign(new Error('Failed to start Antigravity: language server failed to start: must not be absolute'), { code: -32603 })), false);
+  assert.equal(isStaleHostSpawnError(Object.assign(new Error('starting worker: fork/exec failed'), { code: -32000 })), false);
+  assert.equal(isStaleHostSpawnError(new Error('starting worker')), false);
+  assert.equal(isStaleHostSpawnError(undefined), false);
 });
 
 test('an existing literal MCP name is preserved when an encoded collision needs the same suffix', () => {
@@ -1667,110 +1725,6 @@ test('isInBandStreamInterruptedNotice matches standalone agy banner without fals
     false,
   );
   assert.equal(isInBandStreamInterruptedNotice('Normal reply text'), false);
-});
-
-test('repairAgyConversationDbTail repairs aborted SQLite tails in-place while preserving earlier steps and KV cache prefix', async () => {
-  const { DatabaseSync } = await import('node:sqlite');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-repair-unit-'));
-  const dbPath = path.join(tmpDir, 'sess-repair.db');
-  try {
-    const db = new DatabaseSync(dbPath);
-    db.exec(`
-      CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
-      CREATE TABLE steps (
-        idx integer PRIMARY KEY,
-        step_type integer NOT NULL DEFAULT 0,
-        status integer NOT NULL DEFAULT 0,
-        has_subtrajectory numeric NOT NULL DEFAULT false,
-        metadata blob, error_details blob, permissions blob, task_details blob, render_info blob,
-        step_payload blob, step_format integer NOT NULL DEFAULT 0
-      );
-    `);
-    db.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)').run('traj-repair-1', 'sess-repair');
-    db.close();
-
-    // Seed Turn 1 (user + text reply) + Turn 2 (user + completed tool batch + aborted tool batch)
-    const steps = convertDshMessagesToAgySteps({
-      historyMessages: [
-        { role: 'user', content: [{ type: 'text', text: 'Turn 1 question' }] },
-        { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 answer' }] },
-        { role: 'user', content: [{ type: 'text', text: 'Turn 2 question' }] },
-        {
-          role: 'assistant',
-          content: [{ type: 'tool-call', id: 'tc-ok', name: 'read', arguments: '{"file_path":"a.ts"}' }],
-        },
-        { role: 'tool', toolCallId: 'tc-ok', content: [{ type: 'text', text: 'OK_CONTENT' }] },
-        {
-          role: 'assistant',
-          content: [{ type: 'tool-call', id: 'tc-canceled', name: 'read', arguments: '{"file_path":"b.ts"}' }],
-        },
-        { role: 'tool', toolCallId: 'tc-canceled', content: [{ type: 'text', text: 'CANCELED_CONTENT' }] },
-      ],
-      tools: [{ name: 'read', description: 'Read', parameters: { type: 'object' } }],
-      bridgeToolNames: ['read'],
-    });
-    hydrateAgyConversationDb({ dbPath, sessionId: 'sess-repair', steps });
-
-    // 1. Healthy DB (ends on closing text PLANNER_RESPONSE): zero-write no-op!
-    const healthy = repairAgyConversationDbTail({ dbPath, sessionId: 'sess-repair' });
-    assert.equal(healthy.repaired, false);
-    assert.equal(healthy.deletedRows, 0);
-    assert.equal(healthy.appendedClosingStep, false);
-
-    // Inspect plannerPayloadHasToolCalls on real encoded steps
-    const dbCheck = new DatabaseSync(dbPath);
-    const allRows = dbCheck.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all();
-    // [0:user, 1:planner-text, 2:user, 3:planner-tool(ok), 4:mcp-tool(ok), 5:planner-tool(canceled), 6:mcp-tool(canceled), 7:closing-text]
-    assert.equal(plannerPayloadHasToolCalls(allRows[1].step_payload), false);
-    assert.equal(plannerPayloadHasToolCalls(allRows[3].step_payload), true);
-    assert.equal(plannerPayloadHasToolCalls(allRows[5].step_payload), true);
-
-    // Capture exact raw bytes of Turn 1 reply (idx=1) and completed tool (idx=4) to prove in-place preservation
-    const origIdx1Payload = Buffer.from(allRows[1].step_payload);
-    const origIdx4Payload = Buffer.from(allRows[4].step_payload);
-
-    // 2. Simulate exact Turn 18 abort: drop closing step (idx=7) and mark idx=6 MCP_TOOL as status=6 (CANCELED)
-    dbCheck.prepare('DELETE FROM steps WHERE idx = 7').run();
-    dbCheck.prepare('UPDATE steps SET status = 6 WHERE idx = 6').run();
-    dbCheck.close();
-
-    const midToolRepair = repairAgyConversationDbTail({ dbPath, sessionId: 'sess-repair' });
-    assert.equal(midToolRepair.repaired, true);
-    assert.equal(midToolRepair.deletedRows, 2, 'Must delete canceled MCP_TOOL (idx=6) AND orphaned tool-call PLANNER_RESPONSE (idx=5)');
-    assert.equal(midToolRepair.appendedClosingStep, true, 'Must close completed MCP_TOOL (idx=4) with text PLANNER_RESPONSE');
-    assert.equal(midToolRepair.remainingSteps, 6);
-
-    const dbAfter1 = new DatabaseSync(dbPath);
-    const rowsAfter1 = dbAfter1.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx ASC').all();
-    assert.deepEqual(
-      rowsAfter1.map((r) => [r.idx, r.step_type, r.status]),
-      [
-        [0, AGY_STEP_TYPE_USER_INPUT, 3],
-        [1, AGY_STEP_TYPE_PLANNER_RESPONSE, 3],
-        [2, AGY_STEP_TYPE_USER_INPUT, 3],
-        [3, AGY_STEP_TYPE_PLANNER_RESPONSE, 3],
-        [4, AGY_STEP_TYPE_MCP_TOOL, 3],
-        [5, AGY_STEP_TYPE_PLANNER_RESPONSE, 3],
-      ],
-    );
-    assert.equal(Buffer.compare(Buffer.from(rowsAfter1[1].step_payload), origIdx1Payload), 0);
-    assert.equal(Buffer.compare(Buffer.from(rowsAfter1[4].step_payload), origIdx4Payload), 0);
-    assert.equal(plannerPayloadHasToolCalls(rowsAfter1[5].step_payload), false);
-
-    // 3. Simulate Step-1 abort: append a dangling USER_INPUT (idx=6) with no model reply -> repair strips only idx=6!
-    dbAfter1
-      .prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload, step_format) VALUES (6, ?, 3, 0, ?, 0)')
-      .run(AGY_STEP_TYPE_USER_INPUT, Buffer.from([8, 14]));
-    dbAfter1.close();
-
-    const step1AbortRepair = repairAgyConversationDbTail({ dbPath, sessionId: 'sess-repair' });
-    assert.equal(step1AbortRepair.repaired, true);
-    assert.equal(step1AbortRepair.deletedRows, 1);
-    assert.equal(step1AbortRepair.appendedClosingStep, false);
-    assert.equal(step1AbortRepair.remainingSteps, 6);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
 });
 
 test('convertDshMessagesToAgySteps closes dangling tool batches after empty or aborted turns and caps huge user steps', () => {

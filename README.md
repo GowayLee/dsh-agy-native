@@ -19,7 +19,7 @@ Third-party OAuth proxies that impersonate Antigravity clients directly against 
 - **100% Official Binary Egress & Untouched `systemInstruction` (Zero OAuth Scraping)** — Every upstream model request is authenticated and sent exclusively by your locally installed, Google-signed `agy` binary over the Agent Client Protocol (`agy acp --stdio`). Official `systemInstruction` components remain 100% untouched (`excludeDefaultComponents` is never set and third-party persona prompts are never appended into `systemInstruction`), backed by an **attempt-1 upstream `429`/`403` circuit breaker** that immediately cancels `agy`'s internal 8-attempt retry loop to prevent retry storms.
 - **First-Class Eager DSH Tools (`eagerMcpServers`)** — Mounts a loopback-only (`127.0.0.1:0`) Streamable-HTTP MCP bridge with per-session cryptographic tokens so DSH tools appear to Gemini/Claude as native first-class tools (no `call_mcp_tool` lazy-loading indirection or 2 KB output truncation).
 - **Parallel Tool Micro-Batching & Argument Sanitization** — Coalesces concurrent MCP `tools/call` arrivals into unified DSH `ToolCallBlock` batches and strips `agy`-injected `toolSummary` fields to preserve `additionalProperties: false` schemas.
-- **Shared ACP transport** — Conversations and auxiliary requests have separate ACP session IDs and authenticated MCP endpoints. Idle cleanup closes individual sessions. Cold replay represents historical images as text and forwards all new messages after the last assistant or tool result.
+- **Shared ACP transport** — Conversations and auxiliary requests have separate ACP session IDs and authenticated MCP endpoints. Idle cleanup closes individual sessions, and the host once no session remains. A host whose binary was replaced on disk (e.g. after `agy update`) is retired without interrupting its sessions; only new sessions move to a fresh host. Cold replay represents historical images as text and forwards all new messages after the last assistant or tool result.
 - **Full Model & Thinking Level Support** — Automatically discovers all models available to your subscription tier (`Gemini 4 Neon` including `xhigh`, `Gemini 4 Carbon`, `Gemini 4 Argon`, `Gemini 4 Hydrogen` including `xhigh`, `Gemini 3.8 Flash`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, `Orchestrator`, etc.), native multimodal `ImageBlock` inputs, streaming `reasoning` chunks, and disjoint `TokenUsage` metrics.
 
 ---
@@ -31,11 +31,6 @@ Third-party OAuth proxies that impersonate Antigravity clients directly against 
    ```bash
    agy login
    ```
-3. Verify your local environment (uses **zero** model tokens):
-   ```bash
-   npx dsh-agy-native doctor
-   ```
-
 ---
 
 ## Installation in DeepSeek Harness
@@ -80,8 +75,7 @@ Once enabled, select **Antigravity (Google AI Ultra / Pro)** in the DSH model pi
 | `idleMinutes` | `60` | Minutes before recycling an idle session (`0` keeps sessions warm indefinitely). |
 | `batchWindowMs` | `25` | Micro-batch window (ms) for coalescing concurrent MCP tool invocations. |
 | `maxToolOutputBytes` | `180000` | UTF-8 safe byte cap per tool output returned over the MCP bridge. |
-| `resumeSessions` | `true` | Attempt ACP `session/load` recovery across worker restarts before falling back to structured transcript replay. |
-| `forwardContextUpdates` | `true` | Forward mutated `developer` context surfaces incrementally without tearing down warm ACP sessions. |
+| `resumeSessions` | `true` | Attempt ACP `session/load` recovery across worker restarts before falling back to a cold rebuild. An existing trajectory is never patched in place. |
 
 ---
 
@@ -105,20 +99,21 @@ AgyWorkerPool (Sticky conversation slots + isolated #auxSlot for title/summary)
 
 ---
 
+### Terminal outcomes
+
+Every ACP `stopReason` is reported to DSH as it happened: an empty or whitespace-only final reply is DSH's `EMPTY_RESPONSE` failure (DSH's own retry policy, visible in the UI, decides whether to retry), a cancelled turn is `aborted`, `refusal` is `CONTENT_REFUSED`, and anything unknown is an error. The adapter never re-prompts `agy` on its own to hide an empty reply, and a `session/prompt` is never retried.
+
 ### Tool routing
 
 The adapter uses ACP's `--process-per-session` flag when the installed CLI supports it. This lets each new ACP session discover its own HTTP MCP catalog while conversation turns can still reuse a warm session. Older binaries retain their existing launch arguments. [Official ACP flag reference](https://antigravity.google/docs/ide/extensions/acp/#flags)
 
-In standard DSH sessions the model receives the exact active (non-`deferLoading`) eager names exposed by the session's `dsh` bridge; when DSH activates additional tools mid-session (e.g. via ToolSearch or preset changes), the adapter reloads the existing ACP session via `session/load` to refresh `tools/list` without losing conversation history. When switching mid-conversation from non-Gemini models (Claude, DeepSeek, OpenAI) or after `/compact` / session forks, historical turns are protocol-converted directly into `agy`'s native SQLite trajectory (`session/load`) rather than flattened into `session/prompt`, avoiding `agy`'s ~192 KB single-prompt truncation cap. In PTC sessions the outer call is `mcp_dsh_run_code`, and the program uses the names in the DSH SDK. Ambient MCP servers can have similar names. Permission to enter the bridge applies only to a registered tool on that bridge. DSH handles execution and its own approvals.
+In standard DSH sessions the model receives the exact active (non-`deferLoading`) eager names exposed by the session's `dsh` bridge; when DSH activates additional tools mid-session (e.g. via ToolSearch or preset changes), the adapter reloads the existing ACP session via `session/load` to refresh `tools/list` without losing conversation history. When switching mid-conversation from non-Gemini models (Claude, DeepSeek, OpenAI) or after `/compact` / session forks, historical turns are protocol-converted directly into `agy`'s native SQLite trajectory (`session/load`) rather than flattened into `session/prompt`, avoiding `agy`'s ~192 KB single-prompt truncation cap. In PTC sessions the outer call is `mcp_dsh_run_code`; the program uses the advertised `mcp_dsh_<tool_name>` names, and ambient MCP servers with similar names are off limits. Permission to enter the bridge applies only to a registered tool on that bridge. DSH handles execution and its own approvals.
 
 ## CLI Diagnostics & Testing
 
 ```bash
 # Run unit, mock ACP, and real Cordis + LlmRuntime integration tests
 npm test
-
-# Run zero-token diagnostic check against your local official `agy` binary
-npm run doctor
 
 # Run opt-in end-to-end live test against your signed-in `agy` binary
 npm run test:live

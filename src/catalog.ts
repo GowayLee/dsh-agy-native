@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { LlmModelBadge, LlmModelInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
@@ -197,8 +196,10 @@ export class AgyModelCatalog {
     this.#getMaxContextWindow =
       (typeof opts === 'object' && opts?.getMaxContextWindow) ||
       (() => AGY_PRE_CHECKPOINT_CONTEXT_CAP);
-    const baseDir = cacheDir ?? path.join(os.homedir(), '.dsh', 'cache');
-    this.#cacheFilePath = path.join(baseDir, 'dsh-agy-native-catalog.json');
+    // Without a cache directory the catalog lives in memory only (tests, programmatic use).
+    // The plugin resolves the official DSH cache directory through the host's `dshHomePath`
+    // service; this module never guesses a `~/.dsh` location on its own.
+    this.#cacheFilePath = cacheDir ? path.join(cacheDir, 'dsh-agy-native-catalog.json') : undefined;
     this.#loadFromDisk();
   }
 

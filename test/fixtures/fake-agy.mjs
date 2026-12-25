@@ -99,7 +99,7 @@ function send(obj) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n');
 }
 
-async function callMcp(mcpServer, method, params) {
+async function callMcp(mcpServer, method, params, signal) {
   const headers = { 'content-type': 'application/json' };
   for (const h of mcpServer.headers ?? []) {
     headers[h.name] = h.value;
@@ -107,6 +107,7 @@ async function callMcp(mcpServer, method, params) {
   const resp = await fetch(mcpServer.url, {
     method: 'POST',
     headers,
+    signal,
     body: JSON.stringify({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e6), method, params }),
   });
   return resp.json();
@@ -114,12 +115,12 @@ async function callMcp(mcpServer, method, params) {
 
 const permissions = new Map();
 let permissionSeq = 0;
-function permission(sessionId, name) {
+function permission(sessionId, name, rawInput) {
   const id = `perm-${++permissionSeq}`;
   return new Promise(resolve => {
     permissions.set(id, resolve);
     send({ id, method: 'session/request_permission', params: {
-      sessionId, toolCall: { name },
+      sessionId, toolCall: { name, ...(rawInput ? { rawInput } : {}) },
       options: ['allow_once', 'reject_once'].map(kind => ({ kind, optionId: kind })),
     } });
   });
@@ -138,6 +139,7 @@ rl.on('line', async (line) => {
       id: msg.id,
       result: {
         protocolVersion: 1,
+        agentInfo: { name: 'fake-agy', version: '0.0.0-fake' },
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: { image: true },
@@ -154,6 +156,17 @@ rl.on('line', async (line) => {
   }
   if (msg.method === 'session/new') {
     const meta = msg.params?._meta?.antigravity ?? {};
+    // One-shot session/new failure injectors (consumed on first use).
+    if (fs.existsSync('fail-new-fork-exec')) {
+      fs.unlinkSync('fail-new-fork-exec');
+      send({ id: msg.id, error: { code: -32603, message: 'Failed to start a Antigravity process for the session: starting worker: fork/exec /home/u/.local/bin/agy.1734567890.old: no such file or directory' } });
+      return;
+    }
+    if (fs.existsSync('fail-new-lsp')) {
+      fs.unlinkSync('fail-new-lsp');
+      send({ id: msg.id, error: { code: -32603, message: 'Failed to start Antigravity: language server failed to start: must not be absolute: /tmp/x' } });
+      return;
+    }
     if (msg.params.mcpServers?.length && !process.argv.includes('--process-per-session')) {
       send({ id: msg.id, error: { code: -32602, message: 'Missing per-session HTTP MCP worker' } });
       return;
@@ -206,6 +219,12 @@ rl.on('line', async (line) => {
 
   if (msg.method === 'session/load') {
     const sessionId = msg.params.sessionId;
+    // One-shot resume failure injector (consumed on first use).
+    if (fs.existsSync('fail-load')) {
+      fs.unlinkSync('fail-load');
+      send({ id: msg.id, error: { code: -32000, message: 'No saved session' } });
+      return;
+    }
     // The crash scenario saves one pre-crash session; newly created sessions in this process can always load.
     if (
       fs.existsSync('saved-session') &&
@@ -344,6 +363,43 @@ rl.on('line', async (line) => {
       }
       appendFakeDbStep(sessionId, 15, 6, fakeTextPlannerPayload('aborted'));
       send({ id: msg.id, result: { stopReason: 'cancelled' } });
+      return;
+    }
+
+    if (textJoined.includes('REFUSAL_FINAL')) {
+      send({ id: msg.id, result: { stopReason: 'refusal' } });
+      return;
+    }
+    if (textJoined.includes('UNKNOWN_STOP_FINAL')) {
+      send({ id: msg.id, result: { stopReason: 'weird_future_reason' } });
+      return;
+    }
+    if (textJoined.includes('PERMISSION_READ_FILE')) {
+      // Native built-in read_file asking to read an audio file: the audio bypass is gone,
+      // so the adapter must answer on its own (no DSH tool owns `read_file`).
+      const outcome = await permission(sessionId, 'read_file', { Path: '/tmp/user-voice.wav' });
+      send({ method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: `read_file=${outcome}` },
+      } } });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (textJoined.includes('CALL_TOOL_DISCONNECT') && sess.mcpServer) {
+      // Issue a tools/call and drop the HTTP connection before the bridge can answer,
+      // then carry on as agy would once it notices the MCP connection died.
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 80);
+      await callMcp(sess.mcpServer, 'tools/call', {
+        name: 'get_left',
+        arguments: { q: 'will-disconnect' },
+      }, ac.signal).catch(() => null);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      send({ method: 'session/update', params: { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'disconnected-and-continued' },
+      } } });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
 

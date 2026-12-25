@@ -7,10 +7,11 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import { AgyModelCatalog } from './catalog.js';
+import type { AgyLogger } from './logging.js';
 import { LoopbackMcpBridge } from './mcp-bridge.js';
 import type { ImageBytesLoader } from './session-sync.js';
 import type { ResolvedAgyAcpConfig } from './types.js';
-import { AgyWorkerPool } from './worker-pool.js';
+import { AgyWorkerPool, type HostStaleReasonProbe } from './worker-pool.js';
 
 /**
  * Native DeepSeek Harness `LlmAdapter` backed exclusively by the local official
@@ -30,16 +31,17 @@ export class AgyAcpAdapter extends LlmAdapter {
     catalog?: AgyModelCatalog;
     mcpBridge?: LoopbackMcpBridge;
     loadImage?: ImageBytesLoader;
+    logger?: AgyLogger;
+    hostStaleReasonProbe?: HostStaleReasonProbe;
+    transportIdleGraceMs?: number;
     onCatalogError?: (error: string | undefined) => void;
     onTierUpdated?: (tierName: string | undefined) => void;
   }) {
     super();
     this.#getConfig = opts.getConfig;
-    const initialCfg = opts.getConfig();
     this.#catalog =
       opts.catalog ??
       new AgyModelCatalog({
-        cacheDir: initialCfg.cacheDir,
         getMaxContextWindow: () => this.#getConfig().maxContextWindow,
       });
     this.#lastTierName = this.#catalog.tier?.name;
@@ -51,6 +53,9 @@ export class AgyAcpAdapter extends LlmAdapter {
       mcpBridge: this.#mcpBridge,
       catalog: this.#catalog,
       loadImage: opts.loadImage,
+      logger: opts.logger,
+      hostStaleReasonProbe: opts.hostStaleReasonProbe,
+      transportIdleGraceMs: opts.transportIdleGraceMs,
     });
   }
 

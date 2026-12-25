@@ -103,52 +103,32 @@ export function resolveAgyBinary(explicitPath?: string, env: NodeJS.ProcessEnv =
 /**
  * Build a sanitized child environment for `agy acp --stdio` that guarantees
  * subscription OAuth credentials are used rather than ambient API keys.
+ * It also pins `AGY_CLI_DISABLE_AUTO_UPDATE=true`: agy's background auto-updater
+ * renames the running binary out from under a long-lived `agy acp` host, after which
+ * every new worker fails with `-32603 fork/exec`. Correctness must not depend on the
+ * user's shell or systemd environment carrying that switch.
  */
 export function createSanitizedAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   for (const key of STRIPPED_AUTH_ENV_KEYS) {
     delete env[key];
   }
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
   return env;
 }
 
 /**
- * Return the Antigravity CLI state directory and verify whether it is writable.
- * A read-only `~/.gemini/antigravity-cli` causes `agy` token refresh during
- * `session/new` to stall indefinitely.
+ * Stable identity of the `agy` binary on disk (real path + inode + mtime + size).
+ * Capability probes are keyed by it, so an in-place upgrade that overwrites the same
+ * path invalidates the cached answer instead of serving the previous binary's flags.
  */
-export function checkAgyStateDirectory(homeDir = os.homedir()): { stateDir: string; writable: boolean } {
-  const geminiDir = path.join(homeDir, '.gemini');
-  const stateDir = path.join(geminiDir, 'antigravity-cli');
+export function agyFileIdentity(agyPath: string): string {
   try {
-    if (fs.existsSync(stateDir)) {
-      fs.accessSync(stateDir, fs.constants.R_OK | fs.constants.W_OK);
-      return { stateDir, writable: true };
-    }
-    if (fs.existsSync(geminiDir)) {
-      fs.accessSync(geminiDir, fs.constants.R_OK | fs.constants.W_OK);
-      return { stateDir, writable: true };
-    }
-    fs.accessSync(homeDir, fs.constants.R_OK | fs.constants.W_OK);
-    return { stateDir, writable: true };
+    const real = fs.realpathSync(agyPath);
+    const stat = fs.statSync(real);
+    return `${real}:${stat.ino}:${Math.trunc(stat.mtimeMs)}:${stat.size}`;
   } catch {
-    return { stateDir, writable: false };
-  }
-}
-
-/**
- * Query `agy --version` quickly for diagnostics without touching network endpoints.
- */
-export async function probeAgyVersion(agyPath: string, timeoutMs = 4000): Promise<string | undefined> {
-  try {
-    const { stdout, stderr } = await execFileAsync(agyPath, ['--version'], {
-      timeout: timeoutMs,
-      env: createSanitizedAgyEnv(),
-    });
-    const combined = `${stdout}\n${stderr}`.trim();
-    return combined.split(/\r?\n/)[0]?.trim() || undefined;
-  } catch {
-    return undefined;
+    return agyPath;
   }
 }
 
@@ -156,7 +136,8 @@ const acpSessionWorkers = new Map<string, Promise<boolean>>();
 
 /** Older ACP binaries may not implement per-session HTTP MCP workers. */
 export function supportsProcessPerSession(agyPath: string): Promise<boolean> {
-  const cached = acpSessionWorkers.get(agyPath);
+  const key = agyFileIdentity(agyPath);
+  const cached = acpSessionWorkers.get(key);
   if (cached) return cached;
   const supported = execFileAsync(agyPath, ['acp', '--help'], {
     env: createSanitizedAgyEnv(),
@@ -165,11 +146,50 @@ export function supportsProcessPerSession(agyPath: string): Promise<boolean> {
     ({ stdout, stderr }) => /^\s*--process-per-session(?:\s|$)/m.test(stdout + '\n' + stderr),
     (err: NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null }) => {
       if (err?.killed || err?.signal) {
-        acpSessionWorkers.delete(agyPath);
+        acpSessionWorkers.delete(key);
       }
       return false;
     },
   );
-  acpSessionWorkers.set(agyPath, supported);
+  acpSessionWorkers.set(key, supported);
   return supported;
+}
+
+/**
+ * Why a running `agy acp --process-per-session` host can no longer spawn new workers,
+ * or `undefined` when it still can. Linux only: the host re-execs its own executable
+ * path for every new session, so compare `/proc/<pid>/exe` with the binary on disk.
+ * Stale means the two differ *and* the running image is clearly an older incarnation of
+ * the on-disk file (same basename: agy's auto-updater renames it to `agy.<ts>.old
+ * (deleted)`; versioned symlinks keep the name `agy`). An unrelated executable (an
+ * interpreter running a script) is reported as unknown rather than stale; process exit
+ * is `alive`'s job.
+ */
+export function hostExeMismatch(
+  host: { pid: number; agyPath: string },
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (platform !== 'linux') return undefined;
+  let running: string;
+  let onDisk: string;
+  try {
+    running = fs.readlinkSync(`/proc/${host.pid}/exe`);
+    onDisk = fs.realpathSync(host.agyPath);
+  } catch {
+    return undefined;
+  }
+  if (running === onDisk) return undefined;
+  if (!path.basename(running).startsWith(path.basename(onDisk))) return undefined;
+  return `host exe ${running} no longer matches on-disk ${onDisk}`;
+}
+
+/**
+ * Whether an `session/new` rejection means the host could not fork/exec a worker
+ * (stale or missing host binary). Only this -32603 flavour is worth one retry on a
+ * fresh host; configuration failures such as `language server failed to start` are not.
+ */
+export function isStaleHostSpawnError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return code === -32603 && /fork\/exec|starting worker/i.test(message);
 }

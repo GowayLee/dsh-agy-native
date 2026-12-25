@@ -34,10 +34,6 @@
    ```bash
    agy login
    ```
-3. 一键运行零 Token 消耗的环境与模型池诊断：
-   ```bash
-   npx dsh-agy-native doctor
-   ```
 
 ---
 
@@ -79,16 +75,19 @@ dsh plugin --profile web add -w ./dsh-agy-native-0.2.2.tgz
 | `idleMinutes` | `60` | 空闲会话 回收分钟数（设为 `0` 则常驻不回收）。 |
 | `batchWindowMs` | `25` | 并发 MCP 工具调用的微批聚合窗口（毫秒）。 |
 | `maxToolOutputBytes` | `180000` | 单次工具输出返回给 `agy` 的 UTF-8 安全字节上限（防多字节截断乱码）。 |
-| `resumeSessions` | `true` | Worker 重启后优先尝试 `session/load` 恢复会话，失败时自动回退至保留完整工具历史的结构化重放。 |
-| `forwardContextUpdates` | `true` | 当 `dsh-context-os` 等插件更新历史 `developer` 上下文面时，以增量方式同步而不重置热会话。 |
+| `resumeSessions` | `true` | Worker 重启后优先尝试 `session/load` 恢复会话，失败时回退到冷重建；已有轨迹绝不被原位修改。 |
 
 ---
+
+## 终止状态
+
+ACP 的每个 `stopReason` 都按原样上报给 DSH：空回复或纯空白回复是 DSH 的 `EMPTY_RESPONSE` 失败码（由 DSH 自己的重试策略在界面上可见地决定是否重试），取消的回合是 `aborted`，`refusal` 是 `CONTENT_REFUSED`，未知值一律按错误处理。适配器绝不会为了掩盖空回复而自行再次提示 `agy`，`session/prompt` 也绝不重试。
 
 ## 工具路由与多会话隔离
 
 当本机安装的 `agy` CLI 支持 `--process-per-session` 时，适配器会自动启用该官方 ACP 参数，使每个新建 ACP 会话独立拉取自己的 HTTP MCP 工具目录（同时同会话内的多轮对话依然复用热会话）；旧版本二进制会自动保持原有启动参数。[官方 ACP 参数参考](https://antigravity.google/docs/ide/extensions/acp/#flags)
 
-在标准 DSH 会话中，模型仅接收当前已激活（非 `deferLoading`）的 DSH 工具声明；当 DSH 上层在中途动态激活新工具（如 ToolSearch 或切换权限预设）时，适配器直接通过 `session/load` 原地刷新当前 ACP 会话的 MCP 工具目录，绝不丢弃已有会话历史。当从非 Gemini 模型（DeepSeek、Claude、OpenAI）中途切入、执行 `/compact` 或会话 Fork 时，历史轮次会通过协议转换直接写入原生 `agy` SQLite 会话轨迹再经 `session/load` 加载，`session/prompt` 仅发送当轮新输入，彻底避免 `agy` 单次请求 ~192 KB 截断。在 PTC 会话中，外层调用为 `mcp_dsh_run_code`，程序内部则使用 DSH SDK 中的原始工具名。即使环境中存在同名的外部 MCP 服务器，ACP 权限校验也仅放行当前 `dsh` 桥接端已注册的工具，工具执行与审批继续完全由 DSH 接管。
+在标准 DSH 会话中，模型仅接收当前已激活（非 `deferLoading`）的 DSH 工具声明；当 DSH 上层在中途动态激活新工具（如 ToolSearch 或切换权限预设）时，适配器直接通过 `session/load` 原地刷新当前 ACP 会话的 MCP 工具目录，绝不丢弃已有会话历史。当从非 Gemini 模型（DeepSeek、Claude、OpenAI）中途切入、执行 `/compact` 或会话 Fork 时，历史轮次会通过协议转换直接写入原生 `agy` SQLite 会话轨迹再经 `session/load` 加载，`session/prompt` 仅发送当轮新输入，彻底避免 `agy` 单次请求 ~192 KB 截断。在 PTC 会话中，外层调用为 `mcp_dsh_run_code`，程序内部使用已公布的 `mcp_dsh_<tool_name>` 名字；即使环境中存在同名的外部 MCP 服务器也不得调用，ACP 权限校验仅放行当前 `dsh` 桥接端已注册的工具，工具执行与审批继续完全由 DSH 接管。
 
 ---
 

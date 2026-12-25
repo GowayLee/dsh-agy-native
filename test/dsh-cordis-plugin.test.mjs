@@ -13,19 +13,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
 
 test('dsh-agy-native mounts cleanly in real Cordis + @deepseek-ai/dsh-llm LlmRuntime and unloads cleanly', async (t) => {
-  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cordis-test-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cordis-test-'));
   const ctx = new Context();
   t.after(async () => {
     await ctx.fiber.dispose();
-    fs.rmSync(tmpCache, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   });
+
+  // The host's official data-directory resolver (app-boot provides it before any plugin).
+  ctx.provide('dshHomePath', (...segments) => path.join(tmpHome, ...segments));
 
   const llmFiber = ctx.plugin(LlmRuntime);
   await llmFiber.inertia;
 
   const pluginFiber = ctx.plugin(AgyAcpPlugin, {
     agyPath: FAKE_AGY_PATH,
-    cacheDir: tmpCache,
   });
   await pluginFiber.inertia;
 
@@ -65,6 +67,28 @@ test('dsh-agy-native mounts cleanly in real Cordis + @deepseek-ai/dsh-llm LlmRun
 
   const textEnd = chunks.find((c) => c.type === 'block-end' && c.block.type === 'text');
   assert.match(textEnd.block.text, /Model=gemini-4-hydrogen-xhigh/);
+
+  // The model catalog cache lands in the official DSH cache category, never a guessed ~/.dsh path.
+  assert.ok(
+    fs.existsSync(path.join(tmpHome, 'cache', 'dsh-agy-native', 'dsh-agy-native-catalog.json')),
+    'catalog cache must be written through dshHomePath(cache, dsh-agy-native)',
+  );
+
+  // Wave 1: an empty reply reaches the runtime as a terminal `error` finish with DSH's own
+  // EMPTY_RESPONSE code, so the runtime's (visible) retry policy owns what happens next.
+  const emptyCall = await ctx.llm.prepareCall({ provider: 'agy-acp', model: 'gemini-4-hydrogen' });
+  const emptyChunks = [];
+  for await (const chunk of emptyCall.stream({
+    ...emptyCall.config,
+    sessionId: 'cordis-empty-reply',
+    messages: [{ id: 'u-empty', role: 'user', content: [{ type: 'text', text: 'ALWAYS_WHITESPACE_FINAL' }], source: { kind: 'user' } }],
+  })) {
+    emptyChunks.push(chunk);
+  }
+  const emptyFinish = emptyChunks.find((c) => c.type === 'finish');
+  assert.equal(emptyFinish.reason.kind, 'error');
+  assert.equal(emptyFinish.reason.failure.code, 'EMPTY_RESPONSE');
+  assert.equal(emptyChunks.filter((c) => c.type === 'block-end' && c.block.type === 'text').length, 0, 'no phantom whitespace text block');
 
   // Unload plugin fiber and verify provider route is cleanly released
   await pluginFiber.dispose();

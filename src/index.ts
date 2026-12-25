@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { AdapterRegistrationHandle, LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
 import { AgyAcpAdapter } from './adapter.js';
+import { AgyModelCatalog } from './catalog.js';
 import { Config, DEFAULT_PROVIDER_NAME, resolveAgyAcpConfig, type RawPluginConfig } from './config.js';
 import type { ImageBytesLoader } from './session-sync.js';
 
@@ -59,9 +60,19 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
     };
   };
 
+  const homePath = ctx.get('dshHomePath');
+  if (typeof homePath !== 'function') {
+    throw new Error('dsh-agy-native: dshHomePath service unavailable; cannot locate the DSH cache directory');
+  }
+
   const adapter = new AgyAcpAdapter({
     getConfig: settings,
+    catalog: new AgyModelCatalog({
+      cacheDir: homePath('cache', 'dsh-agy-native'),
+      getMaxContextWindow: () => settings().maxContextWindow,
+    }),
     loadImage,
+    logger: ctx.logger,
     onCatalogError: (err) => {
       if (disposed) return;
       if (err !== lastError) {
@@ -83,9 +94,11 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
     directoryHandle.replace([makeDirectoryEntry()]);
   }
 
+  // Return the disposal promise so the host awaits the ACP processes actually exiting
+  // instead of dropping it as a dangling task.
   ctx.effect(() => () => {
     disposed = true;
-    void adapter.dispose();
+    return adapter.dispose();
   });
 }
 

@@ -20,9 +20,6 @@
     },
     "./package.json": "./package.json"
   },
-  "bin": {
-    "dsh-agy-native": "dist/cli.js"
-  },
   "files": [
     "dist",
     "cordis.patch.yml",
@@ -40,7 +37,6 @@
     "build": "tsc",
     "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs",
     "test:live": "npm run build && DSH_AGY_LIVE_TEST=1 node --test --test-concurrency=1 test/live-agy.test.mjs",
-    "doctor": "npm run build && node dist/cli.js doctor",
     "prepack": "npm run build",
     "prepare": "npm run build"
   },

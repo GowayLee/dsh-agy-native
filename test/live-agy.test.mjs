@@ -26,7 +26,6 @@ test(
     const cfg = resolveAgyAcpConfig({
       poolSize: 1,
       batchWindowMs: 25,
-      cacheDir: tmpCache,
     });
 
     const adapter = new AgyAcpAdapter({

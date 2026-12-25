@@ -5,7 +5,6 @@ export {
   type AcpPromptResponse,
   type AcpPromptUsage,
   type AcpSubscriptionTier,
-  type AgyDoctorReport,
   type AgyEffortSlug,
   type AgyReplayMetadata,
   type CatalogModelEntry,
@@ -17,10 +16,10 @@ export {
 } from './types.js';
 
 export {
+  hostExeMismatch,
+  isStaleHostSpawnError,
   STRIPPED_AUTH_ENV_KEYS,
-  checkAgyStateDirectory,
   createSanitizedAgyEnv,
-  probeAgyVersion,
   resolveAgyBinary,
   supportsProcessPerSession,
 } from './binary.js';
@@ -80,22 +79,21 @@ export {
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
   plannerPayloadHasToolCalls,
-  repairAgyConversationDbTail,
-  resolveAgyConversationDbPath,
   splitMessagesForTrajectorySync,
   type ConvertedAgyStep,
   type ConvertedAgyToolCall,
-  type RepairAgyDbResult,
 } from './trajectory-db.js';
 
 export {
   AgyWorkerPool,
   AgyWorkerSlot,
   IMPLICIT_CACHE_TTL_MS,
+  SharedTransport,
   createInFlightTurnUsageState,
   estimateIntermediateStepUsage,
   mapAcpUsageToDsh,
   reconcileFinalStepUsage,
+  type HostStaleReasonProbe,
   type InFlightTurnUsageState,
 } from './worker-pool.js';
 
@@ -108,4 +106,3 @@ export {
   resolveAgyAcpConfig,
   unwrapVolatileConfig,
 } from './config.js';
-export { runAgyDoctor } from './doctor.js';
