@@ -56,7 +56,7 @@ async function collectChunks(iterable) {
  * One working directory (catalog.json + rpc.log), a capturing logger and a host-staleness
  * probe driven by a `stale-host` flag file (stands in for "the binary on disk changed").
  */
-function fixture(t, { idleTtlMs } = {}) {
+function fixture(t, { idleTtlMs, transportIdleGraceMs } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stability-'));
   fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify([{ modelId: 'gemini-4-carbon', name: 'Carbon' }]));
   const logs = [];
@@ -76,6 +76,7 @@ function fixture(t, { idleTtlMs } = {}) {
     getConfig: () => cfg,
     catalog: new AgyModelCatalog(dir),
     logger,
+    transportIdleGraceMs,
     hostStaleReasonProbe: client => (client.pid === stalePid ? 'host exe replaced on disk (test)' : undefined),
   });
   t.after(async () => {
@@ -208,28 +209,52 @@ test('agy built-in read_file on an audio file is rejected: only DSH-registered t
 
 test('a host whose binary was replaced is retired without interrupting its sessions; new sessions move to a fresh host and the old one exits last', { timeout: 15000 }, async t => {
   const f = fixture(t, { idleTtlMs: 150 });
-  const a1 = await f.collect('A', [user('hello')]);
+  const tools = [toolSchema('get_left'), toolSchema('get_right')];
+  const a1 = await f.collect('A', [user('hello')], { tools });
+  const d1 = await f.collect('D', [user('hello')]);
   const host1 = hostPidOf(a1);
+  assert.equal(hostPidOf(d1), host1);
   f.markHostStale(host1);
 
   // A's next turn keeps its warm ACP session on the retiring host.
-  const a2 = await f.collect('A', [user('hello'), assistantFrom(a1), user('again')]);
+  const a2 = await f.collect('A', [user('hello'), assistantFrom(a1), user('again')], { tools });
   assert.equal(acpSessionOf(a2), acpSessionOf(a1), 'an active session is not interrupted by the retirement');
   assert.ok(f.logs.some(([, msg]) => new RegExp(`retiring agy host pid=${host1}`).test(msg)), 'the retirement is logged');
 
-  // A brand-new session needs a host that can still spawn workers.
-  const b1 = await f.collect('B', [user('hello')]);
+  // A brand-new session needs a host that can still spawn workers. It must carry its DSH
+  // tools across the switch: the first turn calls them and DSH's results flow back.
+  const b1 = await f.collect('B', [user('CALL_PARALLEL_TOOLS')], { tools });
   const host2 = hostPidOf(b1);
   assert.notEqual(host2, host1);
   assert.ok(f.logs.some(([, msg]) => new RegExp(`agy host started pid=${host2}`).test(msg)));
+  assert.equal(finishOf(b1).reason.kind, 'tool-calls', 'tools declared on the fresh host endpoint');
+  const b1Calls = toolCallsOf(b1);
+  assert.deepEqual(b1Calls.map(c => c.name).sort(), ['get_left', 'get_right']);
+  const b2 = await f.collect('B', [
+    user('CALL_PARALLEL_TOOLS'), assistantFrom(b1),
+    toolResult(b1Calls.find(c => c.name === 'get_left').id, 'LEFT_RESULT'),
+    toolResult(b1Calls.find(c => c.name === 'get_right').id, 'RIGHT_RESULT'),
+  ], { tools });
+  assert.equal(finishOf(b2).reason.kind, 'stop');
+  assert.equal(textOf(b2), 'Combined=LEFT_RESULT+RIGHT_RESULT');
+  assert.equal(acpSessionOf(b2), acpSessionOf(b1), 'results resolve the very session the fresh host opened');
 
-  // The retired host exits once its last session is gone, and only then.
+  // A prefix rewrite (compaction) forces A to open a new ACP session: that moves it off the
+  // retiring host, and the endpoint created by the switch must carry the tools too.
+  const a3 = await f.collect('A', [
+    user('hello (compacted)'), assistantFrom(a1), user('again'), assistantFrom(a2), user('CALL_PARALLEL_TOOLS'),
+  ], { tools });
+  assert.equal(finishOf(a3).reason.kind, 'tool-calls', 'tools declared on the endpoint created by the host switch');
+  assert.deepEqual(toolCallsOf(a3).map(c => c.name).sort(), ['get_left', 'get_right']);
+  assert.equal(hostPidOf(a3), host2, 'a brand-new ACP session lands on the fresh host');
+  assert.ok(f.logs.some(([, msg]) => new RegExp(`ACP session A moves from agy host pid=${host1} to pid=${host2}`).test(msg)));
+
+  // The retired host exits once its last session (D) is gone, and only then.
   assert.ok(!f.logs.some(([, msg]) => /closing retired agy host/.test(msg)));
-  await sleep(400); // A's idle TTL (150ms) elapses
+  await sleep(400); // D's idle TTL (150ms) elapses
   assert.ok(f.logs.some(([, msg]) => msg === `closing retired agy host pid=${host1}: last session released`));
   assert.ok(!f.logs.some(([, msg]) => new RegExp(`closing retired agy host pid=${host2}`).test(msg)), 'the live host stays up');
 });
-
 test('session/new failing with -32603 fork/exec is retried exactly once on a fresh host; other -32603 failures surface as they are', { timeout: 15000 }, async t => {
   const f = fixture(t);
   const a1 = await f.collect('A', [user('hello')]);
@@ -246,19 +271,97 @@ test('session/new failing with -32603 fork/exec is retried exactly once on a fre
 
   // fork/exec means the host binary is gone: retire it and retry the side-effect-free call once.
   fs.writeFileSync(path.join(f.dir, 'fail-new-fork-exec'), '1');
+  const tools = [toolSchema('get_left'), toolSchema('get_right')];
   const beforeFork = f.rpc();
-  const c1 = await f.collect('C', [user('hello')]);
+  const c1 = await f.collect('C', [user('CALL_PARALLEL_TOOLS')], { tools });
   const forkDelta = f.rpc().slice(beforeFork.length);
   assert.equal(occurrences(forkDelta, 'session/new'), 2);
   assert.equal(occurrences(forkDelta, 'session/prompt'), 1, 'the prompt itself is never retried');
-  assert.equal(finishOf(c1).reason.kind, 'stop');
+  assert.equal(finishOf(c1).reason.kind, 'tool-calls', 'tools declared on the endpoint created by the retry');
+  const c1Calls = toolCallsOf(c1);
+  assert.deepEqual(c1Calls.map(c => c.name).sort(), ['get_left', 'get_right']);
   const host2 = hostPidOf(c1);
   assert.notEqual(host2, host1);
   assert.ok(f.logs.some(([, msg]) => new RegExp(`retiring agy host pid=${host1}.*fork/exec`).test(msg)));
   assert.ok(f.logs.some(([, msg]) => new RegExp(`retried session/new once on fresh agy host pid=${host2}`).test(msg)));
+  const c2 = await f.collect('C', [
+    user('CALL_PARALLEL_TOOLS'), assistantFrom(c1),
+    ...c1Calls.map((c, i) => toolResult(c.id, `RETRY_RESULT_${i}`)),
+  ], { tools });
+  assert.equal(finishOf(c2).reason.kind, 'stop');
+  assert.match(textOf(c2), /^Combined=RETRY_RESULT_\d\+RETRY_RESULT_\d$/);
+  assert.equal(acpSessionOf(c2), acpSessionOf(c1));
 
   // A keeps running on the retired host, untouched.
   const a2 = await f.collect('A', [user('hello'), assistantFrom(a1), user('again')]);
   assert.equal(acpSessionOf(a2), acpSessionOf(a1));
   assert.equal(hostPidOf(a2), host1);
+});
+
+test('a queued request that aborts hands its queue place to the still-running turn, never to the request behind it', { timeout: 10000 }, async t => {
+  const f = fixture(t);
+  const first = new AbortController();
+  const t1 = f.collect('queue', [user('WAIT_UNTIL_CANCELLED')], { signal: first.signal });
+  await sleep(60);
+  const second = new AbortController();
+  const t2 = f.collect('queue', [user('second')], { signal: second.signal });
+  await sleep(20);
+  let t3Started = false;
+  const t3 = f.collect('queue', [user('third')]).then(chunks => { t3Started = true; return chunks; });
+  await sleep(20);
+  second.abort(new Error('skip the second'));
+  await assert.rejects(t2, /skip the second/);
+  await sleep(80);
+  assert.equal(occurrences(f.rpc(), 'session/prompt'), 1, 'the third request must not reach agy while the first turn runs');
+  assert.equal(t3Started, false);
+  assert.doesNotMatch(f.rpc(), /session\/cancel/, 'the running turn was not disturbed by the aborted neighbour');
+  first.abort(new Error('done waiting'));
+  await assert.rejects(t1, /done waiting/);
+  const t3Chunks = await t3;
+  assert.equal(finishOf(t3Chunks).reason.kind, 'stop');
+  assert.equal(occurrences(f.rpc(), 'session/prompt'), 2, 'the third request runs right after the first turn ends');
+});
+
+test('a turn started while a gap abort is still closing the old session waits for it and keeps its own session', { timeout: 10000 }, async t => {
+  const f = fixture(t);
+  const tools = [toolSchema('get_left'), toolSchema('get_right')];
+  // The old session's `session/close` reply takes 300ms: the teardown is still in flight
+  // when the next turn starts 50ms after the abort.
+  fs.writeFileSync(path.join(f.dir, 'slow-close'), '1');
+  const ac = new AbortController();
+  const step1 = await f.collect('gap', [user('CALL_PARALLEL_TOOLS')], { tools, signal: ac.signal });
+  const calls = toolCallsOf(step1);
+  assert.equal(calls.length, 2);
+  ac.abort(new Error('stop'));
+  await sleep(50);
+  assert.ok(f.rpc().includes('session/close:'), 'the old session is being closed in the background');
+  const messages = [user('CALL_PARALLEL_TOOLS'), assistantFrom(step1), ...calls.map((c, i) => toolResult(c.id, `RESULT_${i}`))];
+  const step2 = await f.collect('gap', messages, { tools });
+  assert.equal(finishOf(step2).reason.kind, 'stop');
+  assert.equal(occurrences(f.rpc(), 'session/cancel'), 1);
+  assert.equal(occurrences(f.rpc(), 'session/close'), 2, 'old session (teardown) + fresh session (hydration reload), nothing else');
+  assert.ok(f.logs.some(([, msg]) => /abort arrived while DSH was executing tool calls/.test(msg)));
+  // The late teardown must not have touched the new session: the conversation continues warm on it.
+  const afterStep2 = f.rpc();
+  const step3 = await f.collect('gap', [...messages, assistantFrom(step2, 'a2'), user('and now?')], { tools });
+  assert.equal(finishOf(step3).reason.kind, 'stop');
+  assert.equal(acpSessionOf(step3), acpSessionOf(step2), 'the new session survived the previous turn\'s teardown');
+  assert.equal(f.rpc().slice(afterStep2.length), 'session/prompt:\n', 'warm continuation: one prompt, no rebuild');
+});
+
+test('after a catalog-only probe the shared host exits once the transport idle grace elapses', { timeout: 10000 }, async t => {
+  const f = fixture(t, { transportIdleGraceMs: 80 });
+  const models = await f.adapter.listModels('agy-acp');
+  assert.deepEqual(models.map(m => m.id), ['gemini-4-carbon']);
+  const started = f.logs.find(([, msg]) => /agy host started pid=\d+/.test(msg));
+  const hostPid = Number(/pid=(\d+)/.exec(started[1])[1]);
+  await sleep(300);
+  const exitLine = f.logs.find(([, msg]) => msg === 'no ACP session left; closing the idle agy host after 80ms');
+  assert.ok(exitLine, 'the host is closed after the probe leaves no session behind');
+  await sleep(50);
+  assert.throws(() => process.kill(hostPid, 0), /ESRCH/, 'the host process is really gone');
+  // The next request lazily starts a fresh host.
+  const chunks = await f.collect('later', [user('hello')]);
+  assert.equal(finishOf(chunks).reason.kind, 'stop');
+  assert.notEqual(hostPidOf(chunks), hostPid);
 });

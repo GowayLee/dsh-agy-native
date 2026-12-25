@@ -264,6 +264,9 @@ rl.on('line', async (line) => {
 
   if (msg.method === 'session/close') {
     sessions.delete(msg.params.sessionId);
+    // Optional slow acknowledgement: a teardown may still be waiting for this reply while
+    // the next turn already wants its own session.
+    if (fs.existsSync('slow-close')) await new Promise((r) => setTimeout(r, 300));
     send({ id: msg.id, result: {} });
     return;
   }
