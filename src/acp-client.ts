@@ -681,16 +681,20 @@ export class AcpWorkerClient {
       throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
     }
     // `write() === false` means the pipe is full: wait for `drain` instead of buffering blindly.
+    // A host that exits while we wait closes stdin; that must reject so the queue never hangs.
     if (!stdin.write(line)) {
       await new Promise<void>((resolve, reject) => {
         const onDrain = () => { cleanup(); resolve(); };
         const onError = (err: Error) => { cleanup(); reject(err); };
+        const onClose = () => { cleanup(); reject(new Error('dsh-agy-native: agy stdin closed while waiting for drain')); };
         const cleanup = () => {
           stdin.removeListener('drain', onDrain);
           stdin.removeListener('error', onError);
+          stdin.removeListener('close', onClose);
         };
         stdin.once('drain', onDrain);
         stdin.once('error', onError);
+        stdin.once('close', onClose);
       });
     }
   }

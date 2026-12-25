@@ -453,27 +453,27 @@ export function hydrateAgyConversationDb(opts: {
   const db = new DatabaseSync(opts.dbPath);
   try {
     db.exec('PRAGMA busy_timeout = 3000;');
-    const existingSteps = (db.prepare('SELECT COUNT(*) AS count FROM steps').get() as { count: number })
-      .count;
-    if (existingSteps > 0) {
-      throw new Error(
-        `refusing to hydrate agy session ${opts.sessionId}: database already holds ${existingSteps} steps`,
-      );
-    }
-    const metaRow = db
-      .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
-      .get() as { trajectory_id?: string } | undefined;
-    const trajectoryId = metaRow?.trajectory_id || crypto.randomUUID();
-
     const sigMsg = pbBytes(2, pbBytes(1, GEMINI_DUMMY_THOUGHT_SIGNATURE));
     const baseEpoch = Math.max(1, Math.floor(Date.now() / 1000) - opts.steps.length * 2 - 5);
-
     const insertStmt = db.prepare(
       'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, ?, ?, 0, ?, ?, 0)',
     );
 
+    // The emptiness check sits inside the write transaction so nothing can add rows between
+    // the check and the inserts.
     db.exec('BEGIN IMMEDIATE');
     try {
+      const existingSteps = (db.prepare('SELECT COUNT(*) AS count FROM steps').get() as { count: number })
+        .count;
+      if (existingSteps > 0) {
+        throw new Error(
+          `refusing to hydrate agy session ${opts.sessionId}: database already holds ${existingSteps} steps`,
+        );
+      }
+      const metaRow = db
+        .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
+        .get() as { trajectory_id?: string } | undefined;
+      const trajectoryId = metaRow?.trajectory_id || crypto.randomUUID();
       let rowIdx = 0;
       let executionId = crypto.randomUUID();
 

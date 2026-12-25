@@ -109,6 +109,19 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 
+// With a `slow-exit` flag file the host parks on SIGTERM until `release-exit-<pid>` appears, so
+// a test can interleave a host shutdown with new requests deterministically.
+process.on('SIGTERM', () => {
+  if (!fs.existsSync('slow-exit')) process.exit(0);
+  const release = `release-exit-${process.pid}`;
+  const timer = setInterval(() => {
+    if (fs.existsSync(release)) {
+      clearInterval(timer);
+      process.exit(0);
+    }
+  }, 10);
+});
+
 const rl = createInterface({ input: process.stdin });
 const sessions = new Map();
 const createdInThisProcess = new Set();

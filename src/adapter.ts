@@ -136,7 +136,7 @@ export class AgyAcpAdapter extends LlmAdapter {
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     // Throttled (once per hour) age sweep: the first stream of a process is the host start.
-    this.#pool.sweepAgedStorage();
+    void this.#pool.sweepAgedStorage();
     return this.#pool.stream(options);
   }
 

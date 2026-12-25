@@ -31,12 +31,12 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-/** Modification time; a file that cannot be stat'ed right now is never considered expired. */
-function mtimeOf(file: string): number {
+/** Modification time in ms; undefined when the path cannot be stat'ed right now. */
+function mtimeOf(file: string): number | undefined {
   try {
     return fs.statSync(file).mtimeMs;
   } catch {
-    return Number.POSITIVE_INFINITY;
+    return undefined;
   }
 }
 
@@ -102,22 +102,36 @@ export class AgyStorageGc {
 
     return this.#run(async () => {
       const cutoff = now - retentionDays * DAY_MS;
-      const isExpired = (file: string) => mtimeOf(file) < cutoff;
+      const isExpiredFile = (file: string) => {
+        const mtimeMs = mtimeOf(file);
+        return mtimeMs !== undefined && mtimeMs < cutoff;
+      };
       const total = nothingRemoved();
 
+      // A session is only as old as its newest file: SQLite in WAL mode touches `-wal` while
+      // `.db` stays old, and appending deeper under brain/<id>/ does not update the directory's
+      // own mtime on Linux. Sessions are judged by their database files; brain/<id>/ without
+      // any database left is an orphan judged by its newest file.
       const conversations = this.#path('conversations');
-      const expiredSessionIds = new Set<string>();
+      const latestMtimeBySession = new Map<string, number>();
       for (const name of await this.#readdir(conversations)) {
         const match = /^([^.]+)\.db(?:-wal|-shm|-journal)?$/.exec(name);
-        if (match && !activeSessionIds.has(match[1]!) && isExpired(path.join(conversations, name))) {
-          expiredSessionIds.add(match[1]!);
+        if (!match) continue;
+        const sessionId = match[1]!;
+        const mtimeMs = mtimeOf(path.join(conversations, name));
+        if (mtimeMs !== undefined) {
+          latestMtimeBySession.set(sessionId, Math.max(latestMtimeBySession.get(sessionId) ?? 0, mtimeMs));
         }
       }
-      // Sessions whose database is already gone but whose brain directory lingers on.
       const brain = this.#path('brain');
       for (const name of await this.#readdir(brain)) {
-        if (!activeSessionIds.has(name) && isExpired(path.join(brain, name))) expiredSessionIds.add(name);
+        if (!latestMtimeBySession.has(name)) {
+          latestMtimeBySession.set(name, await this.#newestMtime(path.join(brain, name)));
+        }
       }
+      const expiredSessionIds = [...latestMtimeBySession]
+        .filter(([sessionId, mtimeMs]) => !activeSessionIds.has(sessionId) && mtimeMs < cutoff)
+        .map(([sessionId]) => sessionId);
       for (const sessionId of expiredSessionIds) {
         for (const suffix of DB_SIDE_FILES) {
           addSummary(total, await this.#remove(path.join(conversations, `${sessionId}.db${suffix}`)));
@@ -125,7 +139,7 @@ export class AgyStorageGc {
         addSummary(total, await this.#remove(path.join(brain, sessionId)));
         addSummary(total, await this.#removeMatching(this.#path('annotations'), (entry) => entry.startsWith(`${sessionId}.`)));
       }
-      this.#sessionsDeletedSinceSummariesCheck += expiredSessionIds.size;
+      this.#sessionsDeletedSinceSummariesCheck += expiredSessionIds.length;
 
       const shared: ReadonlyArray<readonly [string, RegExp]> = [
         ['log', /^acp-.*\.log$/],
@@ -134,14 +148,14 @@ export class AgyStorageGc {
       for (const [subdir, pattern] of shared) {
         const dir = this.#path(subdir);
         for (const name of await this.#readdir(dir)) {
-          if (pattern.test(name) && isExpired(path.join(dir, name))) {
+          if (pattern.test(name) && isExpiredFile(path.join(dir, name))) {
             addSummary(total, await this.#remove(path.join(dir, name)));
           }
         }
       }
       if (total.removed > 0) {
         this.#logger.info(
-          `storage gc: age sweep (${retentionDays}d) removed ${total.removed} item(s) (${formatBytes(total.bytes)}) from ${expiredSessionIds.size} session(s), logs and implicit state`,
+          `storage gc: age sweep (${retentionDays}d) removed ${total.removed} item(s) (${formatBytes(total.bytes)}) from ${expiredSessionIds.length} session(s), logs and implicit state`,
         );
       }
       return total;
@@ -214,6 +228,17 @@ export class AgyStorageGc {
     const entries = await this.#readdir(target);
     const sizes = await Promise.all(entries.map((entry) => this.#sizeOf(path.join(target, entry))));
     return sizes.reduce<number>((sum, size) => sum + (size ?? 0), 0);
+  }
+
+  /** Newest modification time in a directory tree (the directory itself included); 0 when nothing could be stat'ed. */
+  async #newestMtime(target: string): Promise<number> {
+    const stat = await fs.promises.stat(target).catch(() => undefined);
+    if (!stat) return 0;
+    if (!stat.isDirectory()) return stat.mtimeMs;
+    const newest = await Promise.all(
+      (await this.#readdir(target)).map((entry) => this.#newestMtime(path.join(target, entry))),
+    );
+    return Math.max(stat.mtimeMs, ...newest);
   }
 
   /** Remove one file or directory tree, reporting its former size (nothing when absent). */

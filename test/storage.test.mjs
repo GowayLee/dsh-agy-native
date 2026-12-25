@@ -36,6 +36,23 @@ const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
 fs.chmodSync(FAKE_AGY_PATH, 0o755);
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** Poll `condition` until it holds; fails loudly instead of sleeping a guessed interval. */
+async function waitFor(condition, { timeoutMs = 5000, intervalMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error('waitFor: condition not met in time');
+    await sleep(intervalMs);
+  }
+}
+const isAlive = pid => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const nextMacrotask = () => new Promise(resolve => setImmediate(resolve));
 const user = (text, id = 'u') => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
 const finishOf = chunks => chunks.find(c => c.type === 'finish');
 const textOf = chunks => chunks.find(c => c.type === 'block-end' && c.block.type === 'text')?.block.text ?? '';
@@ -60,9 +77,17 @@ const listDir = dir => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []);
  * A plugin-owned `--gemini-dir` root (so cleanup is enabled and nothing lands in `~/.gemini`),
  * a fake-agy working directory with `catalog.json` + `rpc.log`, and a capturing logger.
  */
-function fixture(t, { transportIdleGraceMs } = {}) {
+function fixture(t, { transportIdleGraceMs, idleTtlMs, catalogCache = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-storage-'));
   fs.writeFileSync(path.join(dir, 'catalog.json'), JSON.stringify([{ modelId: 'gemini-4-carbon', name: 'Carbon' }]));
+  if (catalogCache) {
+    // A cached catalog snapshot spares the probe session, so cleanup counts come from the test's own sessions.
+    fs.mkdirSync(path.join(dir, 'catalog-cache'));
+    fs.writeFileSync(
+      path.join(dir, 'catalog-cache', 'dsh-agy-native-catalog.json'),
+      JSON.stringify({ updatedAt: Date.now(), rawModels: [{ modelId: 'gemini-4-carbon', name: 'Carbon' }] }),
+    );
+  }
   const geminiDir = path.join(dir, 'gemini');
   const stateDir = path.join(geminiDir, AGY_STATE_DIRNAME);
   const logs = [];
@@ -73,7 +98,10 @@ function fixture(t, { transportIdleGraceMs } = {}) {
   };
   const adapters = [];
   const makeAdapter = () => {
-    const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, batchWindowMs: 10, workingDirectory: dir });
+    const cfg = {
+      ...resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, batchWindowMs: 10, workingDirectory: dir }),
+      ...(idleTtlMs === undefined ? {} : { idleTtlMs }),
+    };
     const adapter = new AgyAcpAdapter({
       getConfig: () => cfg,
       catalog: new AgyModelCatalog(path.join(dir, 'catalog-cache')),
@@ -204,6 +232,49 @@ test('age sweep removes expired session files, logs and implicit state but never
   assert.equal(fs.existsSync(path.join(stateDir, 'conversations', 'never-old.db')), true);
 });
 
+test('age sweep judges a session by its newest database file and only cleans brain/<id>/ that has no database left', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gc-mtime-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const logs = [];
+  const logger = { info: m => logs.push(String(m)), warn: m => logs.push(`warn ${m}`), error: m => logs.push(`error ${m}`) };
+  const gc = new AgyStorageGc({ stateDir, getRetentionDays: () => 7, logger });
+
+  // Long-lived session: created 8 days ago (brain/ and .db old), the WAL touched today → kept whole.
+  const [oldDb, wal, brainFile, annotation] = seedSessionFiles(stateDir, 'long-lived', { ageDays: 8 });
+  aged(wal, 0);
+  // Same with a fresh .db and an 8-day-old brain/ → kept whole.
+  const [freshDb, freshWal, freshBrain, freshAnnotation] = seedSessionFiles(stateDir, 'fresh-db', { ageDays: 8 });
+  aged(freshDb, 0);
+  // Orphan brain directory without any database, 9 days old inside and out → removed.
+  const orphan = path.join(stateDir, 'brain', 'orphan');
+  const [orphanFile] = seedSessionFiles(stateDir, 'orphan', { ageDays: 9 });
+  fs.rmSync(path.join(stateDir, 'conversations', 'orphan.db'));
+  fs.rmSync(path.join(stateDir, 'conversations', 'orphan.db-wal'));
+  fs.rmSync(path.join(stateDir, 'annotations', 'orphan.pbtxt'));
+  aged(orphan, 9);
+  // Orphan brain directory still written to today → kept.
+  const liveOrphan = path.join(stateDir, 'brain', 'live-orphan');
+  seedSessionFiles(stateDir, 'live-orphan', { ageDays: 9 });
+  fs.rmSync(path.join(stateDir, 'conversations', 'live-orphan.db'));
+  fs.rmSync(path.join(stateDir, 'conversations', 'live-orphan.db-wal'));
+  fs.rmSync(path.join(stateDir, 'annotations', 'live-orphan.pbtxt'));
+  aged(path.join(liveOrphan, 'summary.pb'), 0);
+  // Everything 9 days old → removed.
+  const [goneDb, goneWal, goneBrain, goneAnnotation] = seedSessionFiles(stateDir, 'gone', { ageDays: 9 });
+
+  const summary = await gc.sweepAged(new Set(), { force: true });
+
+  for (const file of [oldDb, wal, brainFile, annotation, freshDb, freshWal, freshBrain, freshAnnotation]) {
+    assert.ok(fs.existsSync(file), `kept: ${file}`);
+  }
+  for (const file of [orphanFile, goneDb, goneWal, goneBrain, goneAnnotation]) {
+    assert.equal(fs.existsSync(file), false, `removed: ${file}`);
+  }
+  assert.equal(summary.removed, 5, 'orphan brain (1) + db, wal, brain, annotation of the expired session (4)');
+  assert.deepEqual(listDir(path.join(stateDir, 'brain')), ['fresh-db', 'live-orphan', 'long-lived']);
+  assert.match(logs.join('\n'), /age sweep \(7d\) removed 5 item\(s\)[^\n]*from 2 session\(s\)/);
+});
+
 test('conversation_summaries.db is dropped after session cleanup or when bloated, and kept otherwise', async t => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gc-sum-'));
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
@@ -259,6 +330,68 @@ test('a catalog probe is a one-shot session: its files are deleted and the summa
   await sleep(300);
   assert.ok(f.logs.some(([, msg]) => /closing the idle agy host after 80ms/.test(msg)), 'the host exited');
   assert.equal(fs.existsSync(path.join(f.stateDir, 'conversation_summaries.db')), false, 'the index is dropped once no session and no host are left');
+});
+
+test('host idle exit awaits the age sweep before the summaries check, so a swept session also drops conversation_summaries.db', { timeout: 15000 }, async t => {
+  const f = fixture(t, { transportIdleGraceMs: 80, idleTtlMs: 100, catalogCache: true });
+  // The sweep is throttled to once an hour; a steerable clock moves past the entry sweep.
+  const realNow = Date.now.bind(Date);
+  let clockOffsetMs = 0;
+  t.mock.method(Date, 'now', () => realNow() + clockOffsetMs);
+  const summaries = path.join(f.stateDir, 'conversation_summaries.db');
+
+  const t1 = await f.collect('conv', [user('ECHO_PROMPT warm turn')]);
+  const warmSessionId = acpSessionOf(t1);
+  assert.ok(fs.existsSync(summaries), 'the host built its index; nothing has been deleted yet');
+  // A session left behind by an earlier process expires while this conversation idles out.
+  const [expiredDb] = seedSessionFiles(f.stateDir, 'leftover', { ageDays: 8 });
+  clockOffsetMs = 2 * 60 * 60_000;
+
+  // Slot idle (100ms) → host exit (80ms) → age sweep → summaries check sees the sweep's count.
+  await waitFor(() => !fs.existsSync(summaries));
+  assert.equal(fs.existsSync(expiredDb), false);
+  assert.ok(fs.existsSync(path.join(f.stateDir, 'conversations', `${warmSessionId}.db`)), 'the warm session is untouched');
+  const logIndex = (pattern) => f.logs.findIndex(([, msg]) => pattern.test(msg));
+  assert.ok(logIndex(/age sweep \(7d\) removed 4 item\(s\)/) < logIndex(/removed conversation_summaries\.db \(stale after session cleanup\)/), 'sweep before summaries removal');
+  assert.ok(logIndex(/removed conversation_summaries\.db/) >= 0);
+});
+
+test('host idle exit never deletes the summaries index under a session or host that is already up', { timeout: 20000 }, async t => {
+  const summariesPath = stateDir => path.join(stateDir, 'conversation_summaries.db');
+  const hostPids = f => f.logs.filter(([, msg]) => /agy host started pid=\d+/.test(msg)).map(([, msg]) => Number(/pid=(\d+)/.exec(msg)[1]));
+  const exitCount = f => f.logs.filter(([, msg]) => /closing the idle agy host after 80ms/.test(msg)).length;
+  const release = (f, pid) => fs.writeFileSync(path.join(f.dir, `release-exit-${pid}`), '1');
+
+  // 1. A conversation starts while the previous host is still shutting down.
+  const f = fixture(t, { transportIdleGraceMs: 80, catalogCache: true });
+  fs.writeFileSync(path.join(f.dir, 'slow-exit'), '1');
+  await f.collect('aux-1', [user('ECHO_PROMPT first')], { purpose: 'ephemeral' });
+  assert.ok(fs.existsSync(summariesPath(f.stateDir)));
+  await waitFor(() => exitCount(f) === 1); // the first host is parked on SIGTERM
+  const [host1] = hostPids(f);
+  const t2 = await f.collect('conv', [user('ECHO_PROMPT during shutdown')]);
+  assert.equal(finishOf(t2).reason.kind, 'stop');
+  release(f, host1);
+  await waitFor(() => !isAlive(host1));
+  await nextMacrotask();
+  assert.ok(fs.existsSync(summariesPath(f.stateDir)), 'the live conversation keeps its summaries index');
+
+  // 2. Only a host is up (its one-shot request already finished): still kept, dropped once it is gone too.
+  const g = fixture(t, { transportIdleGraceMs: 80, catalogCache: true });
+  fs.writeFileSync(path.join(g.dir, 'slow-exit'), '1');
+  await g.collect('aux-1', [user('ECHO_PROMPT first')], { purpose: 'ephemeral' });
+  await waitFor(() => exitCount(g) === 1);
+  const [gHost1] = hostPids(g);
+  await g.collect('aux-2', [user('ECHO_PROMPT second')], { purpose: 'ephemeral' });
+  const [, gHost2] = hostPids(g);
+  assert.notEqual(gHost2, gHost1);
+  release(g, gHost1); // inside the new host's idle grace: it has no session yet, but it is alive
+  await waitFor(() => !isAlive(gHost1));
+  await nextMacrotask();
+  assert.ok(fs.existsSync(summariesPath(g.stateDir)), 'the live host keeps its summaries index');
+  await waitFor(() => exitCount(g) === 2); // the new host's own idle exit, parked as well
+  release(g, gHost2);
+  await waitFor(() => !fs.existsSync(summariesPath(g.stateDir)));
 });
 
 test('a conversation session superseded by a cold rebuild is closed and its files deleted at once', { timeout: 10000 }, async t => {

@@ -11,7 +11,7 @@ import { AcpWorkerClient, type AcpAgentCapabilitiesSummary, type AcpNewSessionRe
 import { isStaleHostSpawnError, resolveAgyBinary, supportsProcessPerSession } from './binary.js';
 import type { AgyModelCatalog } from './catalog.js';
 import { type AgyLogger, noopLogger, redactSensitive } from './logging.js';
-import { AgyStorageGc } from './storage-gc.js';
+import { AgyStorageGc, type GcSummary } from './storage-gc.js';
 import {
   computeToolsFingerprint,
   type LoopbackMcpBridge,
@@ -454,6 +454,11 @@ export class SharedTransport {
   constructor(opts: { logger?: AgyLogger; staleProbe?: HostStaleReasonProbe } = {}) {
     this.#logger = opts.logger ?? noopLogger;
     this.#staleProbe = opts.staleProbe ?? ((client) => client.hostStaleReason);
+  }
+
+  /** A host is open or opening on this transport, so its files (summaries index) are in use. */
+  get hasHost(): boolean {
+    return this.#current !== undefined || this.#opening !== undefined;
   }
 
   /** The host that accepts new sessions, replacing a dead or stale one. */
@@ -1666,13 +1671,13 @@ export class AgyWorkerPool {
   }
 
   /** Age-based backstop over the isolated data directory; never touches a live ACP session. */
-  sweepAgedStorage(): void {
+  sweepAgedStorage(): Promise<GcSummary> {
     const active = new Set<string>();
     for (const slot of this.#sessions.values()) {
       const id = slot.activeAcpSessionId;
       if (id) active.add(id);
     }
-    void this.#storageGc.sweepAged(active);
+    return this.#storageGc.sweepAged(active);
   }
 
   async ensureCatalogLoaded(): Promise<void> {
@@ -1710,10 +1715,15 @@ export class AgyWorkerPool {
       const idle = this.#transport;
       this.#transport = this.#makeTransport();
       this.#logger.info(`no ACP session left; closing the idle agy host after ${this.#transportIdleGraceMs}ms`);
-      void idle.dispose().then(async () => {
-        this.sweepAgedStorage();
-        await this.#storageGc.deleteSummariesIfStale();
-      }, (error: unknown) => {
+      void idle.dispose()
+        .then(async () => {
+          // The sweep feeds the summaries check, so it has to finish first.
+          await this.sweepAgedStorage();
+          // A request may already have started the next host while this one was shutting down;
+          // its summaries index is live and must stay.
+          if (this.#sessions.size > 0 || this.#probe || this.#transport.hasHost) return;
+          await this.#storageGc.deleteSummariesIfStale();
+        }, (error: unknown) => {
         this.#logger.warn(
           `idle agy host disposal failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
         );
