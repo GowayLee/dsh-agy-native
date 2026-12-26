@@ -51,7 +51,6 @@ const isAlive = pid => {
     return false;
   }
 };
-const nextMacrotask = () => new Promise(resolve => setImmediate(resolve));
 const user = (text, id = 'u') => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
 const finishOf = chunks => chunks.find(c => c.type === 'finish');
 const textOf = chunks => chunks.find(c => c.type === 'block-end' && c.block.type === 'text')?.block.text ?? '';
@@ -326,9 +325,8 @@ test('a catalog probe is a one-shot session: its files are deleted and the summa
   assert.deepEqual(f.sessionsOnDisk(), [], 'the probe session left no trajectory behind');
   assert.deepEqual(f.brainOnDisk(), []);
   assert.ok(f.logs.some(([, msg]) => /storage gc: removed files of 1 closed session\(s\)/.test(msg)), 'the cleanup is summarised in the log');
-  await sleep(300);
-  assert.ok(f.logs.some(([, msg]) => /closing the idle agy host after 80ms/.test(msg)), 'the host exited');
-  assert.equal(fs.existsSync(path.join(f.stateDir, 'conversation_summaries.db')), false, 'the index is dropped once no session and no host are left');
+  await waitFor(() => f.logs.some(([, msg]) => /closing the idle agy host after 80ms/.test(msg)));
+  await waitFor(() => !fs.existsSync(path.join(f.stateDir, 'conversation_summaries.db')));
 });
 
 test('host idle exit awaits the age sweep before the summaries check, so a swept session also drops conversation_summaries.db', { timeout: 15000 }, async t => {
@@ -365,6 +363,7 @@ test('host idle exit never deletes the summaries index under a session or host t
   const hostPids = f => f.logs.filter(([, msg]) => /agy host started pid=\d+/.test(msg)).map(([, msg]) => Number(/pid=(\d+)/.exec(msg)[1]));
   const exitCount = f => f.logs.filter(([, msg]) => /closing the idle agy host after 80ms/.test(msg)).length;
   const release = (f, pid) => fs.writeFileSync(path.join(f.dir, `release-exit-${pid}`), '1');
+  const keptCount = f => f.logs.filter(([, msg]) => /summaries index kept for the session or host now running/.test(msg)).length;
 
   // 1. A conversation starts while the previous host is still shutting down.
   const f = fixture(t, { transportIdleGraceMs: 80, catalogCache: true });
@@ -376,8 +375,7 @@ test('host idle exit never deletes the summaries index under a session or host t
   const t2 = await f.collect('conv', [user('ECHO_PROMPT during shutdown')]);
   assert.equal(finishOf(t2).reason.kind, 'stop');
   release(f, host1);
-  await waitFor(() => !isAlive(host1));
-  await nextMacrotask();
+  await waitFor(() => keptCount(f) === 1); // the exit chain reached its guard and kept the index
   assert.ok(fs.existsSync(summariesPath(f.stateDir)), 'the live conversation keeps its summaries index');
 
   // 2. Only a host is up (its one-shot request already finished): still kept, dropped once it is gone too.
@@ -390,8 +388,7 @@ test('host idle exit never deletes the summaries index under a session or host t
   const [, gHost2] = hostPids(g);
   assert.notEqual(gHost2, gHost1);
   release(g, gHost1); // inside the new host's idle grace: it has no session yet, but it is alive
-  await waitFor(() => !isAlive(gHost1));
-  await nextMacrotask();
+  await waitFor(() => keptCount(g) === 1);
   assert.ok(fs.existsSync(summariesPath(g.stateDir)), 'the live host keeps its summaries index');
   await waitFor(() => exitCount(g) === 2); // the new host's own idle exit, parked as well
   release(g, gHost2);

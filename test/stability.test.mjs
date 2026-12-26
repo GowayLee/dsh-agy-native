@@ -30,6 +30,14 @@ test.after(() => {
 });
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** Poll `condition` until it holds; fails loudly instead of sleeping a guessed interval. */
+async function waitFor(condition, { timeoutMs = 5000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error('waitFor: condition not met in time');
+    await sleep(intervalMs);
+  }
+}
 const occurrences = (text, token) => text.split(token).length - 1;
 
 const user = (text, id = 'u') => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
@@ -111,6 +119,7 @@ test('a tool batch that lands while DSH is still consuming the previous one join
     chunks.push(value);
     if (value.type === 'block-end' && value.block.type === 'tool-call') break;
   }
+  // Deliberate consumer stall past the fake's second batch (55ms): this is the condition under test.
   await sleep(150);
   for (;;) {
     const { value, done } = await iterator.next();
@@ -135,7 +144,7 @@ test('aborting while DSH executes tool calls cancels the suspended ACP turn and 
   assert.doesNotMatch(f.rpc(), /session\/cancel/, 'the tool step itself completed; nothing was cancelled yet');
 
   ac.abort(new Error('user pressed stop'));
-  await sleep(200);
+  await waitFor(() => occurrences(f.rpc(), 'session/close') === 1);
   assert.equal(occurrences(f.rpc(), 'session/cancel'), 1, 'the suspended prompt is cancelled');
   assert.equal(occurrences(f.rpc(), 'session/close'), 1, 'and the ACP session is closed');
   assert.ok(
@@ -155,10 +164,11 @@ test('an abort while queued behind the session\'s in-flight turn rejects at once
   const f = fixture(t);
   const first = new AbortController();
   const p1 = f.collect('queued', [user('WAIT_UNTIL_CANCELLED')], { signal: first.signal });
-  await sleep(60);
+  await waitFor(() => fs.existsSync(path.join(f.dir, 'rpc.log')) && f.rpc().includes('session/prompt:'));
   const second = new AbortController();
   const p2 = f.collect('queued', [user('second turn')], { signal: second.signal });
-  await sleep(30);
+  // p2 is queued once its generator ran up to the lock; one macrotask is enough for that.
+  await new Promise(resolve => setImmediate(resolve));
   const startedAt = Date.now();
   second.abort(new Error('user stop'));
   await assert.rejects(p2, err => /user stop/.test(err.message) && (err.code === 'ABORTED' || err.name === 'AbortError'));
@@ -176,7 +186,8 @@ test('a claimed tool call whose MCP connection drops is reported and the session
   const step1 = await f.collect('drop', [user('CALL_TOOL_DISCONNECT')], { tools });
   const [call] = toolCallsOf(step1);
   assert.ok(call, 'the call was already handed to DSH');
-  await sleep(250); // the fake drops its HTTP request at ~80ms and closes the prompt at ~200ms
+  // The fake drops its HTTP request at ~80ms; the loss is reported once the bridge sees it.
+  await waitFor(() => f.logs.some(([, msg]) => /was claimed by DSH but/.test(msg)));
   const lost = f.logs.find(([, msg]) => /was claimed by DSH but/.test(msg));
   assert.ok(lost, 'the lost call is logged, never silently absorbed');
   assert.match(lost[1], new RegExp(call.id));
@@ -197,9 +208,11 @@ test('terminal stopReasons are reported honestly: refusal → CONTENT_REFUSED, u
     err => err.code === 'INVALID_RESPONSE' && /weird_future_reason/.test(err.message),
   );
   const ac = new AbortController();
-  setTimeout(() => ac.abort(new Error('stop it')), 60);
+  const cancelled = f.collect('cancel', [user('WAIT_UNTIL_CANCELLED')], { signal: ac.signal });
+  await waitFor(() => occurrences(f.rpc(), 'session/prompt') === 3);
+  ac.abort(new Error('stop it'));
   await assert.rejects(
-    f.collect('cancel', [user('WAIT_UNTIL_CANCELLED')], { signal: ac.signal }),
+    cancelled,
     err => err.code === 'ABORTED' && /stop it/.test(err.message),
   );
   assert.equal(occurrences(f.rpc(), 'session/prompt'), 3, 'one prompt per turn, no continuation nudge');
@@ -257,8 +270,8 @@ test('a host whose binary was replaced is retired without interrupting its sessi
 
   // The retired host exits once its last session (D) is gone, and only then.
   assert.ok(!f.logs.some(([, msg]) => /closing retired agy host/.test(msg)));
-  await sleep(400); // D's idle TTL (150ms) elapses
-  assert.ok(f.logs.some(([, msg]) => msg === `closing retired agy host pid=${host1}: last session released`));
+  // D's idle TTL (150ms) elapses and releases the retired host.
+  await waitFor(() => f.logs.some(([, msg]) => msg === `closing retired agy host pid=${host1}: last session released`));
   assert.ok(!f.logs.some(([, msg]) => new RegExp(`closing retired agy host pid=${host2}`).test(msg)), 'the live host stays up');
 });
 test('session/new failing with -32603 fork/exec is retried exactly once on a fresh host; other -32603 failures surface as they are', { timeout: 15000 }, async t => {
@@ -308,15 +321,17 @@ test('a queued request that aborts hands its queue place to the still-running tu
   const f = fixture(t);
   const first = new AbortController();
   const t1 = f.collect('queue', [user('WAIT_UNTIL_CANCELLED')], { signal: first.signal });
-  await sleep(60);
+  await waitFor(() => fs.existsSync(path.join(f.dir, 'rpc.log')) && f.rpc().includes('session/prompt:'));
   const second = new AbortController();
   const t2 = f.collect('queue', [user('second')], { signal: second.signal });
-  await sleep(20);
+  await new Promise(resolve => setImmediate(resolve));
   let t3Started = false;
   const t3 = f.collect('queue', [user('third')]).then(chunks => { t3Started = true; return chunks; });
-  await sleep(20);
+  await new Promise(resolve => setImmediate(resolve));
   second.abort(new Error('skip the second'));
   await assert.rejects(t2, /skip the second/);
+  // A negative check: nothing may happen, so there is no event to wait for. 80ms is ample for a
+  // wrongly released lock to send t3's prompt to the fake.
   await sleep(80);
   assert.equal(occurrences(f.rpc(), 'session/prompt'), 1, 'the third request must not reach agy while the first turn runs');
   assert.equal(t3Started, false);
@@ -339,8 +354,8 @@ test('a turn started while a gap abort is still closing the old session waits fo
   const calls = toolCallsOf(step1);
   assert.equal(calls.length, 2);
   ac.abort(new Error('stop'));
-  await sleep(50);
-  assert.ok(f.rpc().includes('session/close:'), 'the old session is being closed in the background');
+  await waitFor(() => f.rpc().includes('session/close:'));
+  assert.ok(!f.rpc().includes('ack/session-close'), 'the old session is still being closed in the background');
   const messages = [user('CALL_PARALLEL_TOOLS'), assistantFrom(step1), ...calls.map((c, i) => toolResult(c.id, `RESULT_${i}`))];
   const step2 = await f.collect('gap', messages, { tools });
   assert.equal(finishOf(step2).reason.kind, 'stop');
@@ -361,11 +376,15 @@ test('after a catalog-only probe the shared host exits once the transport idle g
   assert.deepEqual(models.map(m => m.id), ['gemini-4-carbon']);
   const started = f.logs.find(([, msg]) => /agy host started pid=\d+/.test(msg));
   const hostPid = Number(/pid=(\d+)/.exec(started[1])[1]);
-  await sleep(300);
-  const exitLine = f.logs.find(([, msg]) => msg === 'no ACP session left; closing the idle agy host after 80ms');
-  assert.ok(exitLine, 'the host is closed after the probe leaves no session behind');
-  await sleep(50);
-  assert.throws(() => process.kill(hostPid, 0), /ESRCH/, 'the host process is really gone');
+  await waitFor(() => f.logs.some(([, msg]) => msg === 'no ACP session left; closing the idle agy host after 80ms'));
+  await waitFor(() => {
+    try {
+      process.kill(hostPid, 0);
+      return false;
+    } catch (error) {
+      return error.code === 'ESRCH';
+    }
+  });
   // The next request lazily starts a fresh host.
   const chunks = await f.collect('later', [user('hello')]);
   assert.equal(finishOf(chunks).reason.kind, 'stop');

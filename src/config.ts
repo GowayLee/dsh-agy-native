@@ -86,6 +86,7 @@ export const Config = z.object({
           .description('Model family ID as the catalog advertises it (for example gemini-4-neon).'),
         contextWindow: z
           .natural()
+          .min(1)
           .max(2097152)
           .description('Optional absolute context window in tokens for this family; replaces maxContextWindow.'),
         reasoning: ReasoningLevel.description('Optional default reasoning effort for this family; replaces the provider-level reasoning.'),

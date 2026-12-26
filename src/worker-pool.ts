@@ -12,6 +12,7 @@ import { isStaleHostSpawnError, resolveAgyBinary, supportsProcessPerSession } fr
 import type { AgyModelCatalog } from './catalog.js';
 import { type AgyLogger, noopLogger, redactSensitive } from './logging.js';
 import { AgyStorageGc, type GcSummary } from './storage-gc.js';
+import { SessionDigestIndex } from './session-digests.js';
 import {
   computeToolsFingerprint,
   type LoopbackMcpBridge,
@@ -188,6 +189,8 @@ export class SharedTransport {
   readonly #bindings = new Map<object, AcpWorkerClient>();
   /** retiring host -> number of bound runtimes still using it. */
   readonly #retiring = new Map<AcpWorkerClient, number>();
+  /** Hosts being shut down (retired or fatally closed); `dispose()` waits for every one. */
+  readonly #closing = new Set<Promise<void>>();
   readonly #logger: AgyLogger;
   readonly #staleProbe: HostStaleReasonProbe;
 
@@ -266,7 +269,7 @@ export class SharedTransport {
     const hosts = [...this.#retiring.keys(), ...this.#current ? [this.#current] : []];
     this.#retiring.clear();
     this.#current = undefined;
-    await Promise.allSettled(hosts.map((host) => host.dispose()));
+    await Promise.allSettled([...hosts.map((host) => host.dispose()), ...this.#closing]);
   }
 
   async #open(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
@@ -302,6 +305,8 @@ export class SharedTransport {
     );
     if (this.#current === host) this.#current = undefined;
     this.#retiring.delete(host);
+    // A malformed frame or a broken stdin leaves the process running: reap it and its temp cwd.
+    this.#reap(host);
   }
 
   #unrefRetiring(client: AcpWorkerClient): void {
@@ -314,7 +319,12 @@ export class SharedTransport {
   #shutdownRetired(client: AcpWorkerClient, why: string): void {
     this.#retiring.delete(client);
     this.#logger.info(`closing retired agy host pid=${client.pid}: ${why}`);
-    void client.dispose();
+    this.#reap(client);
+  }
+
+  #reap(host: AcpWorkerClient): void {
+    const closing = host.dispose().finally(() => this.#closing.delete(closing));
+    this.#closing.add(closing);
   }
 }
 
@@ -329,8 +339,10 @@ export class SessionRuntime {
   readonly #transport: SharedTransport;
   readonly #ownsTransport: boolean;
   readonly #onIdle?: () => void;
+  readonly #onEvict?: () => void;
   readonly #logger: AgyLogger;
   readonly #storageGc: AgyStorageGc;
+  readonly #digests: SessionDigestIndex;
   readonly #oneShot: boolean;
   #client?: AcpWorkerClient;
   #endpoint?: McpSessionEndpoint;
@@ -360,6 +372,9 @@ export class SessionRuntime {
   constructor(opts: {
     id: string;
     transport?: SharedTransport;
+    /** Idle reclaim starts: drop this slot from the pool before its session is closed. */
+    onEvict?: () => void;
+    /** Idle reclaim finished: the session is closed. */
     onIdle?: () => void;
     getConfig: () => ResolvedAgyAcpConfig;
     mcpBridge: LoopbackMcpBridge;
@@ -368,6 +383,8 @@ export class SessionRuntime {
     logger?: AgyLogger;
     /** File-system cleanup of the isolated AGY data directory (red-lined when not isolated). */
     storageGc: AgyStorageGc;
+    /** Last synced history digest per ACP session (shared by the pool); resume refuses an anchor behind it. */
+    digests?: SessionDigestIndex;
     /** Auxiliary / unkeyed slot: its ACP session is discarded with its files once the turn ends. */
     oneShot?: boolean;
   }) {
@@ -375,12 +392,14 @@ export class SessionRuntime {
     this.#transport = opts.transport ?? new SharedTransport();
     this.#ownsTransport = !opts.transport;
     this.#onIdle = opts.onIdle;
+    this.#onEvict = opts.onEvict;
     this.#getConfig = opts.getConfig;
     this.#mcpBridge = opts.mcpBridge;
     this.#catalog = opts.catalog;
     this.#loadImage = opts.loadImage;
     this.#logger = opts.logger ?? noopLogger;
     this.#storageGc = opts.storageGc;
+    this.#digests = opts.digests ?? new SessionDigestIndex();
     this.#oneShot = opts.oneShot ?? false;
   }
 
@@ -454,6 +473,7 @@ export class SessionRuntime {
         // own one-shot session built from the complete messages DSH passed.
         allowResumeFromReplay: cfg.resumeSessions && !!options.sessionId && options.purpose === undefined,
         dshSessionId: options.sessionId,
+        syncedPrefixDigestOf: (id) => this.#digests.get(id),
       });
 
       const priorWarmSessionId = this.#activeAcpSessionId;
@@ -543,6 +563,8 @@ export class SessionRuntime {
         });
       };
       options.signal?.addEventListener('abort', onAbort, { once: true });
+      // An abort during host start, teardown or resume fired before the listener existed.
+      if (options.signal?.aborted) onAbort();
 
       let delivered = false;
       try {
@@ -734,6 +756,7 @@ export class SessionRuntime {
           if (options.purpose === undefined) {
             this.#lastToolsFingerprint = toolsFp;
             this.#lastHistoryPrefixDigest = historyPrefixDigest;
+            if (options.sessionId && meta.acpSessionId) this.#digests.set(meta.acpSessionId, historyPrefixDigest);
           }
           return { response: meta };
         };
@@ -1167,11 +1190,16 @@ export class SessionRuntime {
       this.#logger.info(
         `ACP session ${this.id}: abort arrived while DSH was executing tool calls (${reason.message}); cancelling the suspended turn`,
       );
+      const abortedSessionId = this.#activeAcpSessionId;
       const teardown = this.#abortInFlightTurn(true)
-        .then(() => {
+        .then(async () => {
           if (this.#endpoint === endpoint) {
             endpoint.dispose();
             this.#endpoint = undefined;
+          }
+          // A one-shot slot is discarded with its files; nobody else would ever delete them.
+          if (this.#oneShot && abortedSessionId && this.#activeAcpSessionId !== abortedSessionId) {
+            await this.#storageGc.deleteSessionFiles([abortedSessionId]);
           }
         })
         .catch((error: unknown) => {
@@ -1237,11 +1265,11 @@ export class SessionRuntime {
           `ACP session ${this.id}: tool results never arrived within ${idleTtlMs * 2}ms; reclaiming the suspended turn`,
         );
       }
-      // Close the ACP session while its host is still up; only then report the slot idle.
+      // Leave the pool first, so a request arriving while the session closes gets a fresh slot
+      // instead of this disposing one; the host-exit check runs once the session is closed.
+      this.#onEvict?.();
       void this.dispose().then(
-        () => {
-          if (!this.#busy) this.#onIdle?.();
-        },
+        () => this.#onIdle?.(),
         (error: unknown) => {
           this.#logger.warn(
             `ACP session ${this.id}: idle disposal failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
@@ -1273,6 +1301,8 @@ interface AgyPoolOptions {
    * (default 15s; 0 closes immediately). Keeps back-to-back requests from thrashing.
    */
   transportIdleGraceMs?: number;
+  /** Persisted `acpSessionId -> digest` index (`dshHomePath('state', …)`); in memory only when absent. */
+  digestIndexPath?: string;
 }
 
 const DEFAULT_TRANSPORT_IDLE_GRACE_MS = 15_000;
@@ -1288,23 +1318,29 @@ export class AgyWorkerPool {
   readonly #logger: AgyLogger;
   readonly #transportIdleGraceMs: number;
   readonly #storageGc: AgyStorageGc;
+  readonly #digests: SessionDigestIndex;
 
   constructor(opts: AgyPoolOptions) {
     this.#logger = opts.logger ?? noopLogger;
     this.#transportIdleGraceMs = opts.transportIdleGraceMs ?? DEFAULT_TRANSPORT_IDLE_GRACE_MS;
     const cfg = opts.getConfig();
+    this.#digests = new SessionDigestIndex({ filePath: opts.digestIndexPath, logger: this.#logger });
     this.#storageGc = new AgyStorageGc({
       stateDir: resolveAgyStateDir({ geminiDir: cfg.geminiDir }),
       getRetentionDays: () => this.#opts.getConfig().sessionRetentionDays,
       logger: this.#logger,
+      onSessionsRemoved: (ids) => this.#digests.delete(ids),
     });
     this.#opts = opts;
     this.#transport = this.#makeTransport();
   }
 
-  /** Age-based backstop over the isolated data directory; never touches a live ACP session. */
-  sweepAgedStorage(): Promise<GcSummary> {
-    const active = new Set<string>();
+  /**
+   * Age-based backstop over the isolated data directory; never touches a live ACP session nor
+   * one in `extraActive` (sessions a request is about to resume).
+   */
+  sweepAgedStorage(extraActive: Iterable<string> = []): Promise<GcSummary> {
+    const active = new Set<string>(extraActive);
     for (const slot of this.#sessions.values()) {
       const id = slot.activeAcpSessionId;
       if (id) active.add(id);
@@ -1327,7 +1363,7 @@ export class AgyWorkerPool {
 
   async #probeCatalog(): Promise<void> {
     this.#clearTransportIdleTimer();
-    const probe = new SessionRuntime({ ...this.#opts, storageGc: this.#storageGc, transport: this.#transport, id: 'catalog' });
+    const probe = new SessionRuntime({ ...this.#opts, storageGc: this.#storageGc, digests: this.#digests, transport: this.#transport, id: 'catalog' });
     try {
       await probe.probeCatalog();
     } finally {
@@ -1353,7 +1389,10 @@ export class AgyWorkerPool {
           await this.sweepAgedStorage();
           // A request may already have started the next host while this one was shutting down;
           // its summaries index is live and must stay.
-          if (this.#sessions.size > 0 || this.#probe || this.#transport.hasHost) return;
+          if (this.#sessions.size > 0 || this.#probe || this.#transport.hasHost) {
+            this.#logger.info('idle agy host closed; summaries index kept for the session or host now running');
+            return;
+          }
           await this.#storageGc.deleteSummariesIfStale();
         }, (error: unknown) => {
         this.#logger.warn(
@@ -1435,13 +1474,14 @@ export class AgyWorkerPool {
       slot = new SessionRuntime({
         ...this.#opts,
         storageGc: this.#storageGc,
+        digests: this.#digests,
         transport: this.#transport,
         id: String(key),
         oneShot: typeof key === 'symbol',
-        onIdle: () => {
-          this.#sessions.delete(key);
-          this.#scheduleTransportIdleExit();
+        onEvict: () => {
+          if (this.#sessions.get(key) === slot) this.#sessions.delete(key);
         },
+        onIdle: () => this.#scheduleTransportIdleExit(),
       });
       this.#sessions.set(key, slot);
     }

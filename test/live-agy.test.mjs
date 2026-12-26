@@ -23,13 +23,13 @@ test(
   { skip: process.env.DSH_AGY_LIVE_TEST !== '1' },
   async () => {
     const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-live-e2e-'));
-    const cfg = resolveAgyAcpConfig({
-      poolSize: 1,
-      batchWindowMs: 25,
-    });
+    const cfg = resolveAgyAcpConfig({});
 
+    // Everything agy writes lands in this temp root, never in ~/.gemini.
     const adapter = new AgyAcpAdapter({
       getConfig: () => cfg,
+      geminiDir: path.join(tmpCache, 'gemini'),
+      cacheDir: tmpCache,
       loadImage: async () => ({
         base64: RED_1X1_PNG_BASE64,
         mimeType: 'image/png',
@@ -39,6 +39,16 @@ test(
     try {
       const models = await adapter.listModels('agy-acp');
       assert.ok(models.length > 0, 'Expected real models discovered from agy');
+      // The cheapest family that offers a `low` level; the catalog changes with the subscription.
+      let MODEL;
+      for (const candidate of models) {
+        const info = await adapter.resolveModel('agy-acp', candidate.id);
+        if (info.reasoning?.efforts?.some((effort) => effort.id === 'low')) {
+          MODEL = candidate.id;
+          break;
+        }
+      }
+      assert.ok(MODEL, 'Expected a model family with a low reasoning level');
 
       const tools = [
         {
@@ -86,7 +96,7 @@ test(
         const chunks = await collectChunks(
           adapter.stream({
             provider: 'agy-acp',
-            model: 'gemini-3.8-flash',
+            model: MODEL,
             reasoningEffort: 'low',
             sessionId: 'live-dsh-session-1',
             messages,
@@ -106,7 +116,7 @@ test(
           content: blocks,
           source: {
             provider: 'agy-acp',
-            model: 'gemini-3.8-flash',
+            model: MODEL,
             replayState: finish.replayState,
           },
         });
@@ -148,7 +158,7 @@ test(
       const turn2Chunks = await collectChunks(
         adapter.stream({
           provider: 'agy-acp',
-          model: 'gemini-3.8-flash',
+          model: MODEL,
           reasoningEffort: 'low',
           sessionId: 'live-dsh-session-1',
           messages,
@@ -171,7 +181,7 @@ test(
       // A new role on this same pool slot switches from direct tools to PTC.
       const ptc = await collectChunks(adapter.stream({
         provider: 'agy-acp',
-        model: 'gemini-3.8-flash',
+        model: MODEL,
         sessionId: 'live-dsh-session-2',
         messages: [{ role: 'user', content: [{ type: 'text', text: 'Look up the verification code for jade using the available tool.' }] }],
         tools: [{
@@ -246,7 +256,7 @@ test(
       const cmChunks = await collectChunks(
         adapter.stream({
           provider: 'agy-acp',
-          model: 'gemini-3.8-flash',
+          model: MODEL,
           reasoningEffort: 'low',
           sessionId: 'live-cross-model-session',
           messages: crossModelMessages,

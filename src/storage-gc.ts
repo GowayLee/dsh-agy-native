@@ -53,14 +53,22 @@ export class AgyStorageGc {
   readonly #stateDir: string;
   readonly #getRetentionDays: () => number;
   readonly #logger: AgyLogger;
+  readonly #onSessionsRemoved?: (sessionIds: readonly string[]) => void;
   #warnedDisabled = false;
   #lastSweepAt = 0;
   #sessionsDeletedSinceSummariesCheck = 0;
 
-  constructor(opts: { stateDir: string; getRetentionDays: () => number; logger: AgyLogger }) {
+  constructor(opts: {
+    stateDir: string;
+    getRetentionDays: () => number;
+    logger: AgyLogger;
+    /** Sessions whose files are gone; per-session bookkeeping elsewhere should forget them. */
+    onSessionsRemoved?: (sessionIds: readonly string[]) => void;
+  }) {
     this.#stateDir = path.resolve(opts.stateDir);
     this.#getRetentionDays = opts.getRetentionDays;
     this.#logger = opts.logger;
+    this.#onSessionsRemoved = opts.onSessionsRemoved;
   }
 
   /** Automatic deletion is confined to a directory other than the user's own `agy` data. */
@@ -84,6 +92,7 @@ export class AgyStorageGc {
         this.#sessionsDeletedSinceSummariesCheck += sessionIds.length;
         this.#logger.info(`storage gc: removed files of ${sessionIds.length} closed session(s) (${formatBytes(total.bytes)})`);
       }
+      this.#onSessionsRemoved?.(sessionIds);
       return total;
     });
   }
@@ -140,6 +149,7 @@ export class AgyStorageGc {
         addSummary(total, await this.#removeMatching(this.#path('annotations'), (entry) => entry.startsWith(`${sessionId}.`)));
       }
       this.#sessionsDeletedSinceSummariesCheck += expiredSessionIds.length;
+      if (expiredSessionIds.length > 0) this.#onSessionsRemoved?.(expiredSessionIds);
 
       const shared: ReadonlyArray<readonly [string, RegExp]> = [
         ['log', /^acp-.*\.log$/],

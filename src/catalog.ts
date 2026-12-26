@@ -511,8 +511,11 @@ export class AgyModelCatalog {
         rawModels: parsed.rawModels,
         entries: this.#entriesFor(parsed.rawModels),
       };
-    } catch {
-      // Ignore corrupt cache files
+    } catch (error) {
+      // Pinned families rely on this cache: losing it must be visible.
+      this.#logger?.warn(
+        `catalog: cache ${this.#cacheFilePath} is unreadable (${error instanceof Error ? error.message : String(error)}); starting without a previous catalog`,
+      );
     }
   }
 
@@ -536,8 +539,10 @@ export class AgyModelCatalog {
         'utf8',
       );
       fs.renameSync(tmpPath, this.#cacheFilePath);
-    } catch {
-      // Cache persistence is advisory; ignore write errors
+    } catch (error) {
+      this.#logger?.warn(
+        `catalog: could not write cache ${this.#cacheFilePath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 }

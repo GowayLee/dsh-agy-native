@@ -690,6 +690,11 @@ export function planSessionSync(opts: {
   pendingToolCallIds: ReadonlySet<string>;
   allowResumeFromReplay: boolean;
   dshSessionId?: string;
+  /**
+   * Digest of the last step each ACP session synced (persisted across idle reclaim and
+   * restarts). A replay anchor older than that means DSH rewound in place.
+   */
+  syncedPrefixDigestOf?: (acpSessionId: string) => string | undefined;
 }): SessionSyncDecision {
   const { messages, pendingToolCallIds } = opts;
 
@@ -865,6 +870,12 @@ export function planSessionSync(opts: {
     sameOrLegacyDshSession &&
     (!anchorHadToolCalls || tailHasNewUserTurn)
   ) {
+    // agy's trajectory holds every step up to the last one synced; an anchor behind it means the
+    // history was rewound, and resuming would replay the discarded turns to the model.
+    const syncedDigest = isWarmSession ? undefined : opts.syncedPrefixDigestOf?.(resumableAcpSessionId);
+    if (syncedDigest !== undefined && syncedDigest !== anchorReplay?.historyPrefixDigest) {
+      return { kind: 'cold-full-replay', reason: 'history-rewound-behind-acp-trajectory' };
+    }
     return {
       kind: 'resume-incremental',
       resumeAcpSessionId: resumableAcpSessionId,

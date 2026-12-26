@@ -187,6 +187,13 @@ rl.on('line', async (line) => {
   if (msg.method?.startsWith('session/') && fs.existsSync('catalog.json')) {
     fs.appendFileSync('rpc.log', `${msg.method}:${msg.params?.modelId ?? ''}\n`);
   }
+  // A `garbage-frame` flag makes the next prompt answer with a non-JSON line and then stay alive,
+  // so only the adapter can reap this process.
+  if (msg.method === 'session/prompt' && fs.existsSync('garbage-frame')) {
+    fs.unlinkSync('garbage-frame');
+    process.stdout.write('this is not an ACP frame\n');
+    return;
+  }
   if (msg.method === 'session/new') {
     const meta = msg.params?._meta?.antigravity ?? {};
     // One-shot session/new failure injectors (consumed on first use).
@@ -305,12 +312,17 @@ rl.on('line', async (line) => {
     // the next turn already wants its own session.
     if (fs.existsSync('slow-close')) await new Promise((r) => setTimeout(r, 300));
     send({ id: msg.id, result: {} });
+    if (fs.existsSync('catalog.json')) fs.appendFileSync('rpc.log', 'ack/session-close\n');
     return;
   }
 
   if (msg.method === 'session/prompt') {
     const { sessionId, prompt } = msg.params;
     const sess = sessions.get(sessionId);
+    if (!sess) {
+      send({ id: msg.id, error: { code: -32000, message: `unknown session ${sessionId}` } });
+      return;
+    }
     sess.cancelled = false;
     sess.prompts += 1;
 

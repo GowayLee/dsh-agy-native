@@ -70,6 +70,8 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
     getConfig: settings,
     geminiDir: homePath('cache', 'dsh-agy-native', 'gemini'),
     cacheDir: homePath('cache', 'dsh-agy-native'),
+    // Which history step each ACP session last synced; losing it only weakens the rewind check.
+    digestIndexPath: homePath('state', 'dsh-agy-native', 'session-digests.json'),
     loadImage,
     logger: ctx.logger,
     // Every probe-driven or config-driven change of the exposed catalog (ids, order, windows,

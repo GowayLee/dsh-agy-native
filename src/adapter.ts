@@ -9,7 +9,7 @@ import {
 import { AgyModelCatalog } from './catalog.js';
 import type { AgyLogger } from './logging.js';
 import { LoopbackMcpBridge } from './mcp-bridge.js';
-import type { ImageBytesLoader } from './session-sync.js';
+import { extractReplayMetadata, type ImageBytesLoader } from './session-sync.js';
 import type { ResolvedAgyAcpConfig } from './types.js';
 import { AgyWorkerPool, type HostStaleReasonProbe } from './worker-pool.js';
 
@@ -37,6 +37,8 @@ export class AgyAcpAdapter extends LlmAdapter {
     transportIdleGraceMs?: number;
     /** Plugin-owned AGY data root (`--gemini-dir`), normally `dshHomePath('cache', 'dsh-agy-native', 'gemini')`. */
     geminiDir?: string;
+    /** Persisted session digest index file (`dshHomePath('state', 'dsh-agy-native', 'session-digests.json')`); in memory only when absent. */
+    digestIndexPath?: string;
     onCatalogError?: (error: string | undefined) => void;
     onTierUpdated?: (tierName: string | undefined) => void;
     /** The exposed catalog (ids, order, windows, default efforts, tier) changed; DSH reloads `listModels()`. */
@@ -74,6 +76,7 @@ export class AgyAcpAdapter extends LlmAdapter {
       logger: opts.logger,
       hostStaleReasonProbe: opts.hostStaleReasonProbe,
       transportIdleGraceMs: opts.transportIdleGraceMs,
+      digestIndexPath: opts.digestIndexPath,
     });
   }
 
@@ -152,8 +155,14 @@ export class AgyAcpAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    // Throttled (once per hour) age sweep: the first stream of a process is the host start.
-    void this.#pool.sweepAgedStorage();
+    // Throttled (once per hour) age sweep: the first stream of a process is the host start. It
+    // runs concurrently with this request, so the sessions its history may resume are protected.
+    const referenced = new Set<string>();
+    for (const message of options.messages) {
+      const replay = extractReplayMetadata(message);
+      if (replay?.acpSessionId) referenced.add(replay.acpSessionId);
+    }
+    void this.#pool.sweepAgedStorage(referenced);
     return this.#pool.stream(options);
   }
 
