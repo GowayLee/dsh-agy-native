@@ -100,6 +100,8 @@ Files leave the directory through three paths:
 
 A conversation owns one ACP session. While it is warm, each DSH step sends only the new messages (tool results, new user turn) and `agy` keeps the context. After a restart the adapter resumes the session (`session/resume`, or `session/load` on hosts without resume); when the history prefix changed (compaction, fork, a model switch from another provider) it rebuilds the trajectory from the DSH messages into `agy`'s SQLite database and loads that session. Historical images are replayed as text; new images are forwarded as image blocks.
 
+The adapter records which history step each ACP session last synced in `$DSH_HOME/state/dsh-agy-native/session-digests.json`. When a conversation was rewound in place (DSH continues from an earlier message) after its session went idle or DSH restarted, the trajectory still holds the discarded turns, so the adapter rebuilds instead of resuming. Entries leave the index with their session files.
+
 A host whose binary was replaced on disk keeps serving its existing sessions and is retired once they drain; new sessions open on a fresh host.
 
 ## Terminal outcomes and usage

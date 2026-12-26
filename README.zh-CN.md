@@ -100,6 +100,8 @@ dsh plugin --profile web add -w ./dsh-agy-native-<version>.tgz
 
 一个对话持有一个 ACP 会话。会话热着时，DSH 的每一步只发送新消息（工具结果、新的用户回合），上下文由 `agy` 持有。重启后适配器恢复会话（`session/resume`，无 resume 的宿主用 `session/load`）。历史前缀发生变化时（压缩、fork、从别的 provider 切换模型），适配器把 DSH 消息重建进 `agy` 的 SQLite 数据库并加载该会话。历史图片以文字重放，新图片以图片块转发。
 
+适配器在 `$DSH_HOME/state/dsh-agy-native/session-digests.json` 里记录每个 ACP 会话最后同步到哪一步历史。如果对话在会话空闲回收或 DSH 重启之后被原地回退（DSH 从更早的一条消息继续），轨迹里仍留着被丢弃的回合，适配器会重建而不是恢复。会话文件被删除时，对应条目一并从索引移除。
+
 磁盘上的二进制被替换过的宿主继续服务它的存量会话，存量会话排空后退役，新会话开在新宿主上。
 
 ## 终态与用量
