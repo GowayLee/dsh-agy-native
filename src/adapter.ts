@@ -10,9 +10,11 @@ import { AgyModelCatalog } from './catalog.js';
 import { providerDisplayName } from './config.js';
 import { errorMessage, type AgyLogger } from './logging.js';
 import { LoopbackMcpBridge } from './mcp-bridge.js';
-import { extractReplayMetadata, type ImageBytesLoader } from './session-sync.js';
+import { extractReplayMetadata } from './session-plan.js';
+import type { ImageBytesLoader } from './session-sync.js';
 import type { ResolvedAgyAcpConfig } from './types.js';
-import { AgyWorkerPool, type HostStaleReasonProbe } from './worker-pool.js';
+import type { HostStaleReasonProbe } from './shared-transport.js';
+import { AgyWorkerPool } from './worker-pool.js';
 
 /**
  * Native DeepSeek Harness `LlmAdapter` backed exclusively by the local official

@@ -28,11 +28,14 @@ export {
 } from './binary.js';
 
 export {
-  AgyModelCatalog,
   buildCatalogEntries,
   familyIdOf,
-  type AgyModelCatalogOptions,
   type CatalogPolicy,
+} from './catalog-entries.js';
+
+export {
+  AgyModelCatalog,
+  type AgyModelCatalogOptions,
 } from './catalog.js';
 
 export {
@@ -76,39 +79,41 @@ export {
   buildInitialTurnPromptParts,
   buildMcpToolResultContent,
   cleanSystemPromptText,
-  computeHistoryPrefixDigest,
-  extractReplayMetadata,
   extractSystemPrompt,
   fitPromptPartsToStepBudget,
   formatHarnessGuidelines,
   isAmbientContextMessage,
-  planSessionSync,
   truncateUtf8Middle,
   type ImageBytesLoader,
+} from './session-sync.js';
+
+export {
+  computeHistoryPrefixDigest,
+  extractReplayMetadata,
+  planSessionSync,
   type PendingToolResolution,
   type SessionSyncDecision,
-} from './session-sync.js';
+} from './session-plan.js';
 
 export {
   AGY_STEP_TYPE_MCP_TOOL,
   AGY_STEP_TYPE_PLANNER_RESPONSE,
   AGY_STEP_TYPE_USER_INPUT,
-  GEMINI_DUMMY_THOUGHT_SIGNATURE,
   convertDshMessagesToAgySteps,
-  hydrateAgyConversationDb,
   splitMessagesForTrajectorySync,
   type ConvertedAgyStep,
   type ConvertedAgyToolCall,
-} from './trajectory-db.js';
+} from './trajectory-convert.js';
 
 export {
-  AgyWorkerPool,
-  SessionRuntime,
-  SharedTransport,
-  diffTurnUsage,
-  mapAcpUsageToDsh,
-  type HostStaleReasonProbe,
-} from './worker-pool.js';
+  GEMINI_DUMMY_THOUGHT_SIGNATURE,
+  hydrateAgyConversationDb,
+} from './trajectory-db.js';
+
+export { AgyWorkerPool } from './worker-pool.js';
+export { SessionRuntime } from './session-runtime.js';
+export { SharedTransport, type HostStaleReasonProbe } from './shared-transport.js';
+export { diffTurnUsage, mapAcpUsageToDsh } from './turn-usage.js';
 
 export { AgyAcpAdapter } from './adapter.js';
 export {
