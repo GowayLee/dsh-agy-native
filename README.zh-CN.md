@@ -106,7 +106,7 @@ dsh plugin --profile web add -w ./dsh-agy-native-<version>.tgz
 
 ## 终态与用量
 
-每个 `stopReason` 按原样上报。取消的回合是 `aborted`，`refusal` 是 `CONTENT_REFUSED`，空回复或纯空白回复是 `EMPTY_RESPONSE`（接下来由 DSH 的重试策略决定），其余未知值是 `INVALID_RESPONSE`。流里出现上游 `429` / `403` 横幅时，回合立刻取消并以不可重试的错误返回。适配器不会为了掩盖某个结果而重新提示 `agy`，也从不重试 `session/prompt`。
+每个 `stopReason` 按原样上报。取消的回合是 `aborted`，`refusal` 是 `CONTENT_REFUSED`，空回复或纯空白回复是 `EMPTY_RESPONSE`（接下来由 DSH 的重试策略决定），其余未知值是 `INVALID_RESPONSE`。流里出现上游 `429` / `403` 横幅时，回合立刻取消并以不可重试的错误返回。宿主进程在回合中途退出时，适配器先等 stdout 排空、把 `agy` 临死前写出的最后一帧交给对应的请求，再以通用的退出错误拒绝其余挂起请求（最多等 2 秒）。适配器不会为了掩盖某个结果而重新提示 `agy`，也从不重试 `session/prompt`。
 
 用量上报遵循 `agy 1.6.4` 的实测节奏（2026-12 对单步与多步工具回合的抓包）。`agy` 在 `session/prompt` 的每次模型调用之后发一个 `usage_update`，其 `_meta.antigravity.turnUsage` 是整个 prompt 至今的累计值，最后的 `PromptResponse.usage` 等于最后一个累计值。适配器据此为每一帧上报它与上一帧的精确差额。一个 prompt 内的各 chunk 之和等于 `PromptResponse.usage`，最后一个 chunk 是最后一次模型调用自身的上下文水位，这正是 `dsh-token-meter` 用来锚定的值。不带 `turnUsage` 的帧（prompt 开头的窗口通告）不产生上报，整段 prompt 都没有累计值的帧时，`PromptResponse.usage` 在结束时上报一次。这里没有任何估算，既没有按时间假设的缓存，也没有字符数启发式，更没有凭空生成的 `cacheReadTokens`。
 
