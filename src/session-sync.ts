@@ -1,9 +1,7 @@
 import crypto from 'node:crypto';
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type {
-  AssistantMessage,
   ContentBlock,
-  Message,
   RequestMessage,
   ToolResultMessage,
 } from '@deepseek-ai/dsh-llm';
@@ -18,13 +16,9 @@ export type ImageBytesLoader = (
   signal?: AbortSignal,
 ) => Promise<{ base64: string; mimeType: string } | undefined>;
 
-function isDurableMessage(msg: RequestMessage): msg is Message {
-  return typeof (msg as { id?: unknown }).id === 'string';
-}
-
 export function extractReplayMetadata(msg: RequestMessage): AgyReplayMetadata | undefined {
-  if (msg.role !== 'assistant' || !isDurableMessage(msg)) return undefined;
-  const replay = (msg as AssistantMessage).source?.replayState as
+  if (msg.role !== 'assistant') return undefined;
+  const replay = msg.source.replayState as
     | { response?: unknown }
     | undefined;
   const raw = replay?.response;
@@ -45,10 +39,10 @@ export function cleanSystemPromptText(rawSystemPrompt: string | undefined): stri
     .trim();
 }
 
-function systemMessageText(msg: RequestMessage): string {
+export function systemMessageText(msg: RequestMessage): string {
   return msg.content
-    .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-    .map((b) => b.text)
+    .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+    .map((block) => block.text)
     .join('\n')
     .trim();
 }
@@ -67,9 +61,8 @@ export function extractSystemPrompt(
   if (explicitSystem?.trim()) {
     parts.push(explicitSystem.trim());
   }
-  const limit = Math.max(0, Math.min(endExclusive, messages.length));
   let latestSystemText: string | undefined;
-  for (let i = 0; i < limit; i++) {
+  for (let i = 0; i < endExclusive; i++) {
     const msg = messages[i]!;
     if (msg.role !== 'system') continue;
     latestSystemText = systemMessageText(msg);
@@ -88,30 +81,26 @@ export function extractSystemPrompt(
  */
 export function formatHarnessGuidelines(
   rawSystemPrompt: string | undefined,
-  bridgeToolNames: readonly string[] | boolean,
+  /** Encoded names of the DSH tools this request may call; `undefined` adds no routing section at all. */
+  bridgeToolNames: readonly string[] | undefined,
 ): string | undefined {
   const cleaned = cleanSystemPromptText(rawSystemPrompt);
 
   const sections: string[] = [];
-  if (bridgeToolNames !== false) {
-    const names = bridgeToolNames === true ? undefined : bridgeToolNames;
+  if (bridgeToolNames) {
     const routing = [
       'Use only tools mounted by the DSH MCP server for this request. Do not call tools on ambient MCP servers, even when their names match.',
     ];
-    if (names?.length === 0) {
+    if (bridgeToolNames.length === 0) {
       routing.push(
         'No DSH tools are available for this request. Do not generate Antigravity Artifacts under `brain/`; respond directly.',
       );
-    } else if (names) {
+    } else {
       routing.push(
-        `Direct calls available in this request: ${names.map((name) => `mcp_dsh_${name}`).join(', ')}.`,
+        `Direct calls available in this request: ${bridgeToolNames.map((name) => `mcp_dsh_${name}`).join(', ')}.`,
       );
       routing.push(
         'Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
-      );
-    } else {
-      routing.push(
-        'Invoke the advertised mcp_dsh_<tool_name> directly. Do not generate Antigravity Artifacts under `brain/`; respond directly or use the `mcp_dsh_*` tools.',
       );
     }
     sections.push(routing.join(' '));
@@ -136,14 +125,15 @@ const AMBIENT_SOURCE_KINDS = new Set([
 ]);
 
 /**
- * Identify passive ambient context snapshots injected alongside a turn (using DSH's structured
- * `source` metadata rather than matching English prose) so they are ordered before the active request.
- * Active non-human triggers (`tool-jobs`, `subagent-settled`, `agent-message`, `schedule`, `goal`,
- * `webhook`, etc.) return `false` and remain primary turn inputs.
+ * Passive ambient context snapshots injected alongside a turn, ordered before the active request.
+ * DSH's structured `source` decides first; a user message without one (a one-shot input, or a
+ * producer that attaches none) falls back to its `<system-reminder>` wrapper. Active non-human
+ * triggers (`tool-jobs`, `subagent-settled`, `agent-message`, `schedule`, `goal`, `webhook`, etc.)
+ * return `false` and remain primary turn inputs.
  */
 export function isAmbientContextMessage(msg: RequestMessage): boolean {
   if (msg.role !== 'user') return false;
-  if (msg.content.some((b) => b.type === 'image' || b.type === 'file')) return false;
+  if (msg.content.some((block) => block.type === 'image' || block.type === 'file')) return false;
   const src = (msg as { source?: { kind?: unknown; form?: unknown; slot?: unknown } }).source;
   if (src && typeof src === 'object' && typeof src.kind === 'string') {
     if (AMBIENT_SOURCE_KINDS.has(src.kind)) return true;
@@ -159,38 +149,39 @@ export function isAmbientContextMessage(msg: RequestMessage): boolean {
   return trimmed.startsWith('<system-reminder>');
 }
 
-/** Serialize non-image content blocks of a message into deterministic text for digesting or replay. */
+/**
+ * Text form of a non-image block in the vocabulary `computeHistoryPrefixDigest` hashes; the live
+ * prompt reuses it so the two serializers cannot drift. Images differ by path and stay with callers.
+ */
+function serializeBlockText(block: Exclude<ContentBlock, { type: 'image' }>): string | undefined {
+  switch (block.type) {
+    case 'text':
+      return block.text;
+    case 'file':
+      return `[File attached: ${block.attachment.name} (${block.attachment.bytes} bytes)]`;
+    case 'tool-call':
+      return `<tool_call id="${block.id}" name="${block.name}">${block.arguments}</tool_call>`;
+    case 'tool-addition':
+      return `[Tool activated: ${block.toolName}]`;
+    case 'tool-removal':
+      return `[Tool deactivated: ${block.toolName}]`;
+    case 'reasoning':
+      return undefined;
+  }
+}
+
+/** Serialize content blocks of a message into deterministic text for digesting or replay. */
 export function blocksToPlainText(blocks: readonly ContentBlock[]): string {
   const pieces: string[] = [];
   for (const block of blocks) {
-    switch (block.type) {
-      case 'text':
-        if (block.text) pieces.push(block.text);
-        break;
-      case 'image':
-        pieces.push(
-          `[Image ${block.offloaded ? 'offloaded' : 'attached'}: ${block.attachment.name ?? block.attachment.attachmentId} (${block.attachment.width}x${block.attachment.height})]`,
-        );
-        break;
-      case 'file':
-        pieces.push(
-          `[File attached: ${block.attachment.name} (${block.attachment.bytes} bytes)]`,
-        );
-        break;
-      case 'tool-call':
-        pieces.push(
-          `<tool_call id="${block.id}" name="${block.name}">${block.arguments}</tool_call>`,
-        );
-        break;
-      case 'tool-addition':
-        pieces.push(`[Tool activated: ${block.toolName}]`);
-        break;
-      case 'tool-removal':
-        pieces.push(`[Tool deactivated: ${block.toolName}]`);
-        break;
-      case 'reasoning':
-        break;
+    if (block.type === 'image') {
+      pieces.push(
+        `[Image ${block.offloaded ? 'offloaded' : 'attached'}: ${block.attachment.name ?? block.attachment.attachmentId} (${block.attachment.width}x${block.attachment.height})]`,
+      );
+      continue;
     }
+    const text = serializeBlockText(block);
+    if (text) pieces.push(text);
   }
   return pieces.join('\n');
 }
@@ -218,7 +209,6 @@ export function computeHistoryPrefixDigest(
   endExclusive = messages.length,
   explicitSystem?: string,
 ): string {
-  const limit = Math.max(0, Math.min(endExclusive, messages.length));
   const hash = crypto.createHash('sha256');
 
   const cleanedExplicit = cleanSystemPromptText(explicitSystem);
@@ -226,7 +216,7 @@ export function computeHistoryPrefixDigest(
     appendHashedField(hash, 'explicit-system', cleanedExplicit);
   }
 
-  for (let i = 0; i < limit; i++) {
+  for (let i = 0; i < endExclusive; i++) {
     const msg = messages[i]!;
 
     if (msg.role === 'system') {
@@ -259,10 +249,9 @@ export function computeHistoryPrefixDigest(
     }
 
     if (msg.role === 'tool') {
-      const toolMsg = msg as ToolResultMessage;
-      const plain = blocksToPlainText(toolMsg.content);
-      const id = String(toolMsg.toolCallId ?? '');
-      const status = toolMsg.isError ? '1' : '0';
+      const plain = blocksToPlainText(msg.content);
+      const id = msg.toolCallId;
+      const status = msg.isError ? '1' : '0';
       hash.update('tool\0');
       hash.update(String(Buffer.byteLength(id, 'utf8')));
       hash.update('\0');
@@ -287,11 +276,11 @@ function hasMutatedHistoryPrefix(
   anchorPrefixDigest?: string,
   explicitSystem?: string,
 ): boolean {
-  if (!expectedPrefixDigest && !anchorPrefixDigest) return false;
-  const currentPrefixDigest = computeHistoryPrefixDigest(messages, endExclusive, explicitSystem);
-  if (expectedPrefixDigest && currentPrefixDigest !== expectedPrefixDigest) return true;
-  if (anchorPrefixDigest && currentPrefixDigest !== anchorPrefixDigest) return true;
-  return false;
+  // The two expectations disagree, so no digest of the current prefix can satisfy both.
+  if (expectedPrefixDigest && anchorPrefixDigest && expectedPrefixDigest !== anchorPrefixDigest) return true;
+  const expected = expectedPrefixDigest ?? anchorPrefixDigest;
+  if (!expected) return false;
+  return computeHistoryPrefixDigest(messages, endExclusive, explicitSystem) !== expected;
 }
 
 // agy ACP 1.6.0 scans even passive context for standalone commands and appends
@@ -303,71 +292,55 @@ function quoteContextCommands(text: string): string {
   );
 }
 
-function appendTextPart(parts: AcpPromptPart[], text: string): void {
-  if (!text) return;
-  const last = parts[parts.length - 1];
-  if (last && last.type === 'text') {
-    last.text = `${last.text}\n${text}`;
-  } else {
-    parts.push({ type: 'text', text });
+/**
+ * Append `text` to the trailing text item (newline-separated) or start a new text item; empty text
+ * starts an empty item but never touches an existing one. Prompt parts and MCP result items share
+ * the text-or-image shape.
+ */
+function appendTextItem<Item extends AcpPromptPart | McpToolResultContentItem>(
+  items: Item[],
+  text: string,
+): void {
+  const last = items[items.length - 1];
+  if (last?.type === 'text') {
+    last.text = text ? (last.text ? `${last.text}\n${text}` : text) : last.text;
+    return;
   }
+  items.push({ type: 'text', text } as Item);
 }
 
 async function appendBlocksWithImages(
-  parts: AcpPromptPart[],
+  promptParts: AcpPromptPart[],
   blocks: readonly ContentBlock[],
   loadImage?: ImageBytesLoader,
   signal?: AbortSignal,
 ): Promise<void> {
   for (const block of blocks) {
-    switch (block.type) {
-      case 'text':
-        if (block.text) appendTextPart(parts, block.text);
-        break;
-      case 'image': {
-        if (block.offloaded || !loadImage) {
-          appendTextPart(
-            parts,
-            `[Image ${block.offloaded ? 'offloaded' : 'reference'}: ${block.attachment.name ?? block.attachment.attachmentId} (${block.attachment.width}x${block.attachment.height})]`,
-          );
-          break;
-        }
-        const loaded = await loadImage(block.attachment, signal);
-        if (loaded) {
-          parts.push({
-            type: 'image',
-            data: loaded.base64,
-            mimeType: loaded.mimeType,
-          });
-        } else {
-          appendTextPart(
-            parts,
-            `[Image unavailable: ${block.attachment.name ?? block.attachment.attachmentId}]`,
-          );
-        }
-        break;
+    if (block.type === 'image') {
+      if (block.offloaded || !loadImage) {
+        appendTextItem(
+          promptParts,
+          `[Image ${block.offloaded ? 'offloaded' : 'reference'}: ${block.attachment.name ?? block.attachment.attachmentId} (${block.attachment.width}x${block.attachment.height})]`,
+        );
+        continue;
       }
-      case 'file':
-        appendTextPart(
-          parts,
-          `[File: ${block.attachment.name} (${block.attachment.bytes} bytes)]`,
+      const loaded = await loadImage(block.attachment, signal);
+      if (loaded) {
+        promptParts.push({
+          type: 'image',
+          data: loaded.base64,
+          mimeType: loaded.mimeType,
+        });
+      } else {
+        appendTextItem(
+          promptParts,
+          `[Image unavailable: ${block.attachment.name ?? block.attachment.attachmentId}]`,
         );
-        break;
-      case 'tool-call':
-        appendTextPart(
-          parts,
-          `<tool_call id="${block.id}" name="${block.name}">\n${block.arguments}\n</tool_call>`,
-        );
-        break;
-      case 'tool-addition':
-        appendTextPart(parts, `[Tool enabled: ${block.toolName}]`);
-        break;
-      case 'tool-removal':
-        appendTextPart(parts, `[Tool disabled: ${block.toolName}]`);
-        break;
-      case 'reasoning':
-        break;
+      }
+      continue;
     }
+    const text = serializeBlockText(block);
+    if (text) appendTextItem(promptParts, text);
   }
 }
 
@@ -386,12 +359,7 @@ export async function buildMcpToolResultContent(opts: {
 
   for (const block of opts.content) {
     if (block.type === 'text') {
-      const last = items[items.length - 1];
-      if (last && last.type === 'text') {
-        last.text = block.text ? (last.text ? `${last.text}\n${block.text}` : block.text) : last.text;
-      } else {
-        items.push({ type: 'text', text: block.text });
-      }
+      appendTextItem(items, block.text);
       continue;
     }
 
@@ -412,9 +380,9 @@ export async function buildMcpToolResultContent(opts: {
       continue;
     }
 
-    const serialized = blocksToPlainText([block]);
-    if (serialized) {
-      items.push({ type: 'text', text: serialized });
+    const text = serializeBlockText(block);
+    if (text) {
+      items.push({ type: 'text', text });
     }
   }
 
@@ -439,7 +407,7 @@ export async function buildIncrementalPromptParts(opts: {
   loadImage?: ImageBytesLoader;
   signal?: AbortSignal;
 }): Promise<AcpPromptPart[]> {
-  const parts: AcpPromptPart[] = [];
+  const promptParts: AcpPromptPart[] = [];
   let effectiveCleanedSystem = cleanSystemPromptText(opts.priorSystemPrompt);
   let latestTailSystem: string | undefined;
 
@@ -454,7 +422,7 @@ export async function buildIncrementalPromptParts(opts: {
     if (msg.role === 'developer') {
       const devText = blocksToPlainText(msg.content).trim();
       if (devText) {
-        appendTextPart(parts, `<developer_context>\n${devText}\n</developer_context>`);
+        appendTextItem(promptParts, `<developer_context>\n${devText}\n</developer_context>`);
       }
       continue;
     }
@@ -470,16 +438,15 @@ export async function buildIncrementalPromptParts(opts: {
     if (msg.role === 'assistant') {
       const asstText = blocksToPlainText(msg.content).trim();
       if (asstText) {
-        appendTextPart(parts, `<prior_assistant_turn>\n${asstText}\n</prior_assistant_turn>`);
+        appendTextItem(promptParts, `<prior_assistant_turn>\n${asstText}\n</prior_assistant_turn>`);
       }
       continue;
     }
     if (msg.role === 'tool') {
-      const toolMsg = msg as ToolResultMessage;
-      const out = blocksToPlainText(toolMsg.content);
-      appendTextPart(
-        parts,
-        `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">\n${out}\n</tool_result>`,
+      const out = blocksToPlainText(msg.content);
+      appendTextItem(
+        promptParts,
+        `<tool_result id="${msg.toolCallId}" status="${msg.isError ? 'error' : 'ok'}">\n${out}\n</tool_result>`,
       );
     }
   }
@@ -487,32 +454,32 @@ export async function buildIncrementalPromptParts(opts: {
   if (latestTailSystem !== undefined && latestTailSystem !== effectiveCleanedSystem) {
     effectiveCleanedSystem = latestTailSystem;
     if (latestTailSystem) {
-      appendTextPart(
-        parts,
+      appendTextItem(
+        promptParts,
         `<workspace_guidelines_update>\n${latestTailSystem}\n</workspace_guidelines_update>`,
       );
     }
   }
 
   if (ambientSnapshots.length > 0) {
-    appendTextPart(parts, `<runtime_context>\n${ambientSnapshots.join('\n\n')}\n</runtime_context>`);
+    appendTextItem(promptParts, `<runtime_context>\n${ambientSnapshots.join('\n\n')}\n</runtime_context>`);
   }
 
-  // Protect injected text before appendTextPart can merge it with user input.
-  for (const part of parts) {
+  // Protect injected text before appendTextItem can merge it with user input.
+  for (const part of promptParts) {
     if (part.type === 'text') part.text = quoteContextCommands(part.text);
   }
 
   for (const userMsg of primaryUserMessages) {
-    if (primaryUserMessages.length > 1) appendTextPart(parts, '<user_message>');
-    await appendBlocksWithImages(parts, userMsg.content, opts.loadImage, opts.signal);
-    if (primaryUserMessages.length > 1) appendTextPart(parts, '</user_message>');
+    if (primaryUserMessages.length > 1) appendTextItem(promptParts, '<user_message>');
+    await appendBlocksWithImages(promptParts, userMsg.content, opts.loadImage, opts.signal);
+    if (primaryUserMessages.length > 1) appendTextItem(promptParts, '</user_message>');
   }
 
-  if (parts.length === 0) {
-    parts.push({ type: 'text', text: 'Continue.' });
+  if (promptParts.length === 0) {
+    promptParts.push({ type: 'text', text: 'Continue.' });
   }
-  return parts;
+  return promptParts;
 }
 
 /**
@@ -562,22 +529,22 @@ export function truncateUtf8Middle(text: string, maxBytes: number): string {
  */
 export async function buildInitialTurnPromptParts(opts: {
   messages: readonly RequestMessage[];
-  systemPrompt?: string;
-  bridgeToolNames?: readonly string[] | boolean;
+  systemPrompt: string | undefined;
+  bridgeToolNames?: readonly string[];
   loadImage?: ImageBytesLoader;
   signal?: AbortSignal;
 }): Promise<AcpPromptPart[]> {
-  const parts: AcpPromptPart[] = [];
-  const effectiveSystem = opts.systemPrompt ?? extractSystemPrompt(opts.messages);
-  const guidelines = formatHarnessGuidelines(effectiveSystem, opts.bridgeToolNames ?? false);
+  const promptParts: AcpPromptPart[] = [];
+  const effectiveSystem = opts.systemPrompt;
+  const guidelines = formatHarnessGuidelines(effectiveSystem, opts.bridgeToolNames);
   if (guidelines) {
-    appendTextPart(parts, quoteContextCommands(guidelines));
+    appendTextItem(promptParts, quoteContextCommands(guidelines));
   }
 
-  const nonSystem = opts.messages.filter((m) => m.role !== 'system');
+  const nonSystem = opts.messages.filter((message) => message.role !== 'system');
   if (nonSystem.length === 0) {
-    if (parts.length === 0) parts.push({ type: 'text', text: 'Hello.' });
-    return parts;
+    if (promptParts.length === 0) promptParts.push({ type: 'text', text: 'Hello.' });
+    return promptParts;
   }
 
   const currentParts = await buildIncrementalPromptParts({
@@ -586,9 +553,12 @@ export async function buildInitialTurnPromptParts(opts: {
     loadImage: opts.loadImage,
     signal: opts.signal,
   });
-  parts.push(...currentParts);
-  return fitPromptPartsToStepBudget(parts);
+  promptParts.push(...currentParts);
+  return fitPromptPartsToStepBudget(promptParts);
 }
+
+/** An earlier segment is only kept in part when the remainder is more than this; slivers go. */
+const MIN_KEPT_SEGMENT_BYTES = 96;
 
 /**
  * Keep a first-turn prompt inside `agy`'s per-step truncation budget (`agy` cuts a
@@ -597,26 +567,23 @@ export async function buildInitialTurnPromptParts(opts: {
  * an explicit notice; the latest input keeps its tail and only loses its middle when it alone
  * exceeds the budget.
  */
-/** An earlier segment is only kept in part when the remainder is more than this; slivers go. */
-const MIN_KEPT_SEGMENT_BYTES = 96;
-
-export function fitPromptPartsToStepBudget(parts: readonly AcpPromptPart[]): AcpPromptPart[] {
+export function fitPromptPartsToStepBudget(promptParts: readonly AcpPromptPart[]): AcpPromptPart[] {
   const textBytes = (part: AcpPromptPart) => (part.type === 'text' ? Buffer.byteLength(part.text, 'utf8') : 0);
-  const totalBytes = parts.reduce((sum, part) => sum + textBytes(part), 0);
-  if (totalBytes <= MAX_USER_INPUT_STEP_BYTES) return [...parts];
+  const totalBytes = promptParts.reduce((sum, part) => sum + textBytes(part), 0);
+  if (totalBytes <= MAX_USER_INPUT_STEP_BYTES) return [...promptParts];
 
   const notice = `[dsh-agy-native: input exceeded agy's ${MAX_USER_INPUT_STEP_BYTES}-byte step limit by ${totalBytes - MAX_USER_INPUT_STEP_BYTES} bytes; context was cut to fit, the latest input is kept]\n`;
   const budgetBytes = MAX_USER_INPUT_STEP_BYTES - Buffer.byteLength(notice, 'utf8');
   let latestTextIndex = -1;
-  for (let i = 0; i < parts.length; i++) if (parts[i]!.type === 'text') latestTextIndex = i;
+  for (let i = 0; i < promptParts.length; i++) if (promptParts[i]!.type === 'text') latestTextIndex = i;
   // The latest input's bytes are reserved first; only when it alone exceeds the budget does its
   // middle go.
-  const latestBytes = latestTextIndex < 0 ? 0 : textBytes(parts[latestTextIndex]!);
+  const latestBytes = latestTextIndex < 0 ? 0 : textBytes(promptParts[latestTextIndex]!);
   const latestBudget = Math.min(latestBytes, budgetBytes);
   let remainingBytes = budgetBytes - latestBudget;
 
   const kept: AcpPromptPart[] = [{ type: 'text', text: notice }];
-  parts.forEach((part, index) => {
+  promptParts.forEach((part, index) => {
     if (part.type !== 'text') {
       kept.push(part);
       return;
@@ -643,7 +610,6 @@ export function fitPromptPartsToStepBudget(parts: readonly AcpPromptPart[]): Acp
 export interface PendingToolResolution {
   toolCallId: string;
   content: readonly ContentBlock[];
-  text: string;
   isError?: boolean;
   trailingNotes?: readonly string[];
 }
@@ -663,7 +629,6 @@ export type SessionSyncDecision =
       resumeAcpSessionId: string;
       tailMessages: RequestMessage[];
       priorSystemPrompt?: string;
-      anchorHadToolCalls?: boolean;
     }
   | {
       kind: 'cold-full-replay';
@@ -673,7 +638,7 @@ export type SessionSyncDecision =
 /**
  * Deterministic 3-way synchronization state machine between DSH's `options.messages` and an ACP session:
  * 1. `resolve-pending-tools`: settle dispatched MCP tool calls with multimodal content + trailing notes.
- * 2. `warm-incremental` / `resume-incremental`: prefix & toolset unchanged (or aborted tail repairable in-place) -> send only tail additions.
+ * 2. `warm-incremental` / `resume-incremental`: prefix unchanged and the session resumable -> send only tail additions.
  * 3. `cold-full-replay`: prefix mutated/compacted or no resumable anchor -> open fresh session and hydrate native SQLite trajectory.
  *
  * Auxiliary requests (compaction, ephemeral queries, titles) never reach this planner against a
@@ -683,7 +648,6 @@ export function planSessionSync(opts: {
   messages: readonly RequestMessage[];
   explicitSystem?: string;
   activeAcpSessionId?: string;
-  lastSyncedAnchorId?: string;
   lastToolsFingerprint?: string;
   currentToolsFingerprint: string;
   lastHistoryPrefixDigest?: string;
@@ -709,7 +673,7 @@ export function planSessionSync(opts: {
       const msg = messages[i]!;
       if (
         msg.role === 'assistant' &&
-        msg.content.some((b) => b.type === 'tool-call' && pendingToolCallIds.has(b.id))
+        msg.content.some((block) => block.type === 'tool-call' && pendingToolCallIds.has(block.id))
       ) {
         toolTurnStartIdx = i;
         break;
@@ -756,7 +720,6 @@ export function planSessionSync(opts: {
           return {
             toolCallId: id,
             content: toolMsg.content,
-            text: blocksToPlainText(toolMsg.content),
             isError: toolMsg.isError,
             ...(isLast && trailingNotes.length > 0 ? { trailingNotes } : {}),
           };
@@ -768,46 +731,28 @@ export function planSessionSync(opts: {
     return { kind: 'cold-full-replay', reason: 'pending-tool-mismatch-or-rewind' };
   }
 
-  // Locate the latest assistant message synced with an ACP session
+  // The latest assistant message synced with an ACP session is the anchor everything else is measured from.
   let anchorIdx = -1;
   let anchorReplay: AgyReplayMetadata | undefined;
 
-  if (opts.activeAcpSessionId && opts.lastSyncedAnchorId) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]!;
-      if (isDurableMessage(msg) && msg.id === opts.lastSyncedAnchorId) {
-        anchorIdx = i;
-        anchorReplay = extractReplayMetadata(msg);
-        break;
-      }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const replay = extractReplayMetadata(messages[i]!);
+    if (replay && (!opts.activeAcpSessionId || replay.acpSessionId === opts.activeAcpSessionId)) {
+      anchorIdx = i;
+      anchorReplay = replay;
+      break;
     }
   }
 
-  if (anchorIdx < 0) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const meta = extractReplayMetadata(messages[i]!);
-      if (meta) {
-        if (!opts.activeAcpSessionId || meta.acpSessionId === opts.activeAcpSessionId) {
-          anchorIdx = i;
-          anchorReplay = meta;
-          break;
-        }
-      }
-    }
-  }
-
-  if (anchorIdx < 0) {
+  if (!anchorReplay) {
     return { kind: 'cold-full-replay', reason: 'no-prior-synced-anchor' };
   }
 
-  const isWarmSession = Boolean(
-    opts.activeAcpSessionId &&
-      (!anchorReplay || anchorReplay.acpSessionId === opts.activeAcpSessionId),
-  );
+  const isWarmSession = anchorReplay.acpSessionId === opts.activeAcpSessionId;
 
   const effectiveToolsFp = isWarmSession
-    ? (opts.lastToolsFingerprint ?? anchorReplay?.toolsFingerprint)
-    : anchorReplay?.toolsFingerprint;
+    ? (opts.lastToolsFingerprint ?? anchorReplay.toolsFingerprint)
+    : anchorReplay.toolsFingerprint;
   const toolsChanged = Boolean(
     effectiveToolsFp && effectiveToolsFp !== opts.currentToolsFingerprint,
   );
@@ -818,14 +763,14 @@ export function planSessionSync(opts: {
   }
 
   const expectedPrefixDigest = isWarmSession
-    ? (opts.lastHistoryPrefixDigest ?? anchorReplay?.historyPrefixDigest)
-    : anchorReplay?.historyPrefixDigest;
+    ? (opts.lastHistoryPrefixDigest ?? anchorReplay.historyPrefixDigest)
+    : anchorReplay.historyPrefixDigest;
   if (
     hasMutatedHistoryPrefix(
       messages,
       anchorIdx,
       expectedPrefixDigest,
-      anchorReplay?.historyPrefixDigest,
+      anchorReplay.historyPrefixDigest,
       opts.explicitSystem,
     )
   ) {
@@ -846,15 +791,11 @@ export function planSessionSync(opts: {
   // Legacy envelopes recorded before dshSessionId existed (undefined) remain resumable.
   // When active tool declarations change mid-session, `resume-incremental` closes the old
   // per-session worker and reloads the same `acpSessionId` with the updated MCP catalog.
-  // If a prior tool turn was aborted and a new user turn follows, we still resume the exact same
-  // `acpSessionId` after repairing the aborted SQLite tail in-place (preserving KV cache!).
-  // Only a crashed mid-tool turn awaiting its own live tool resolution (no new user turn yet)
-  // requires rebuilding the trajectory.
   const sameOrLegacyDshSession =
-    !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
+    !anchorReplay.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
   const resumableAcpSessionId = isWarmSession
     ? opts.activeAcpSessionId
-    : opts.allowResumeFromReplay && anchorReplay?.acpSessionId
+    : opts.allowResumeFromReplay
       ? anchorReplay.acpSessionId
       : undefined;
 
@@ -862,9 +803,12 @@ export function planSessionSync(opts: {
     (block) => block.type === 'tool-call',
   );
   const tailHasNewUserTurn = tailMessages.some(
-    (m) => m.role === 'user' && !isAmbientContextMessage(m),
+    (message) => message.role === 'user' && !isAmbientContextMessage(message),
   );
 
+  // An aborted tool turn followed by a new user turn still resumes the same `acpSessionId`; the
+  // trajectory agy holds is left untouched. Only a crashed mid-tool turn awaiting its own live
+  // tool resolution (no new user turn yet) rebuilds cold.
   if (
     resumableAcpSessionId &&
     sameOrLegacyDshSession &&
@@ -873,7 +817,7 @@ export function planSessionSync(opts: {
     // agy's trajectory holds every step up to the last one synced; an anchor behind it means the
     // history was rewound, and resuming would replay the discarded turns to the model.
     const syncedDigest = isWarmSession ? undefined : opts.syncedPrefixDigestOf?.(resumableAcpSessionId);
-    if (syncedDigest !== undefined && syncedDigest !== anchorReplay?.historyPrefixDigest) {
+    if (syncedDigest !== undefined && syncedDigest !== anchorReplay.historyPrefixDigest) {
       return { kind: 'cold-full-replay', reason: 'history-rewound-behind-acp-trajectory' };
     }
     return {
@@ -881,7 +825,6 @@ export function planSessionSync(opts: {
       resumeAcpSessionId: resumableAcpSessionId,
       tailMessages,
       priorSystemPrompt,
-      ...(anchorHadToolCalls ? { anchorHadToolCalls: true } : {}),
     };
   }
 

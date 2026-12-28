@@ -7,10 +7,10 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import { resolveAgyConversationDbPath, resolveAgyStateDir } from './agy-paths.js';
-import { AcpWorkerClient, type AcpAgentCapabilitiesSummary, type AcpNewSessionResult, type AcpStreamCallbacks } from './acp-client.js';
-import { isStaleHostSpawnError, resolveAgyBinary, supportsProcessPerSession } from './binary.js';
+import { AcpWorkerClient, isStaleHostSpawnError, type AcpAgentCapabilitiesSummary, type AcpNewSessionResult, type AcpStreamCallbacks } from './acp-client.js';
+import { resolveAgyBinary, supportsProcessPerSession } from './binary.js';
 import type { AgyModelCatalog } from './catalog.js';
-import { type AgyLogger, noopLogger, redactSensitive } from './logging.js';
+import { type AgyLogger, errorMessage, noopLogger, redactSensitive } from './logging.js';
 import { AgyStorageGc, type GcSummary } from './storage-gc.js';
 import { SessionDigestIndex } from './session-digests.js';
 import {
@@ -71,9 +71,8 @@ class AsyncEventQueue<T> {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    while (this.#waiters.length > 0) {
-      const waiter = this.#waiters.shift()!;
-      waiter({ value: undefined as unknown as T, done: true });
+    for (const waiter of this.#waiters.splice(0)) {
+      waiter({ value: undefined, done: true });
     }
   }
 
@@ -82,7 +81,7 @@ class AsyncEventQueue<T> {
       return { value: this.#items.shift()!, done: false };
     }
     if (this.#closed) {
-      return { value: undefined as unknown as T, done: true };
+      return { value: undefined, done: true };
     }
     return new Promise<IteratorResult<T>>((resolve) => {
       this.#waiters.push(resolve);
@@ -114,17 +113,10 @@ export function mapAcpUsageToDsh(usage: AcpPromptUsage): TokenUsage {
       ? Math.max(0, Math.round(usage.thoughtTokens))
       : undefined;
   const knownPrompt = inputTokens + cacheReadTokens + cacheWriteTokens;
-  const rawTotal =
-    typeof usage.totalTokens === 'number' ? Math.max(0, Math.round(usage.totalTokens)) : undefined;
-  // Preserve @deepseek-ai/dsh-token-meter invariants:
-  // `reasoningTokens <= outputTokens` and `totalTokens === knownPrompt + outputTokens`.
-  const outputTokens =
-    reasoningTokens !== undefined &&
-    reasoningTokens > 0 &&
-    rawTotal !== undefined &&
-    rawTotal === knownPrompt + rawOutput + reasoningTokens
-      ? rawOutput + reasoningTokens
-      : Math.max(rawOutput, reasoningTokens ?? 0);
+  // agy 1.6.4: output already contains thought and total = input + cachedRead + cachedWrite + output.
+  // Keep the dsh-token-meter invariants `reasoningTokens <= outputTokens` and
+  // `totalTokens === knownPrompt + outputTokens`.
+  const outputTokens = Math.max(rawOutput, reasoningTokens ?? 0);
   const totalTokens = knownPrompt + outputTokens;
 
   return {
@@ -264,7 +256,8 @@ export class SharedTransport {
 
   async dispose(): Promise<void> {
     this.#closed = true;
-    await this.#opening?.catch(() => {});
+    // #open() disposes a client that failed to start; here only its settling matters.
+    await Promise.allSettled([this.#opening]);
     this.#bindings.clear();
     const hosts = [...this.#retiring.keys(), ...this.#current ? [this.#current] : []];
     this.#retiring.clear();
@@ -432,7 +425,7 @@ export class SessionRuntime {
     const cfg = this.#getConfig();
     const client = await this.#ensureClient(cfg);
     const caps = await client.start();
-    await this.#ensureCatalog(cfg);
+    await this.#ensureCatalog(client, cfg);
     this.#scheduleIdleTimer(cfg.idleTtlMs);
     return caps;
   }
@@ -518,7 +511,7 @@ export class SessionRuntime {
           // An existing trajectory is never patched in place. Fall back to a clean cold
           // rebuild (fresh session + history conversion) and say why.
           this.#logger.warn(
-            `ACP session ${reloadSessionId} could not be resumed (${redactSensitive(error instanceof Error ? error.message : String(error))}); falling back to cold rebuild`,
+            `ACP session ${reloadSessionId} could not be resumed (${redactSensitive(errorMessage(error))}); falling back to cold rebuild`,
           );
           // Even a timed-out load may have received the URL. Revoke it before trajectory rebuild.
           endpoint.dispose();
@@ -596,10 +589,11 @@ export class SessionRuntime {
               : endpoint.bridgeToolNames;
 
           let promptParts: AcpPromptPart[] | undefined;
+          // The aliased condition is what narrows `syncPlan` to the two incremental kinds below.
           const incremental = this.#activeAcpSessionId && (
             syncPlan.kind === 'warm-incremental' || (syncPlan.kind === 'resume-incremental' && resumed)
           );
-          const fresh = incremental ? undefined : await this.#openFreshSession(cfg, options.tools);
+          const fresh = incremental ? undefined : await this.#openFreshSession(client, cfg, options.tools);
           // A retired host may have been replaced under us while opening the session: that
           // disposes our endpoint along with its staged listener, so rebind to the live one.
           client = this.#client!;
@@ -619,7 +613,7 @@ export class SessionRuntime {
               signal: options.signal,
             });
             if (resumed) {
-              const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames ?? false);
+              const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames);
               if (routing) promptParts.unshift({ type: 'text', text: routing });
             }
           } else {
@@ -629,7 +623,7 @@ export class SessionRuntime {
                   historyMessages: split.historyMessages,
                   explicitSystem: options.system,
                   tools: options.tools,
-                  bridgeToolNames: routingBridgeToolNames ?? false,
+                  bridgeToolNames: routingBridgeToolNames,
                 })
               : [];
 
@@ -675,10 +669,7 @@ export class SessionRuntime {
                 signal: options.signal,
               });
               if (options.purpose !== 'compaction') {
-                const routing = formatHarnessGuidelines(
-                  undefined,
-                  routingBridgeToolNames ?? false,
-                );
+                const routing = formatHarnessGuidelines(undefined, routingBridgeToolNames);
                 if (routing) promptParts.unshift({ type: 'text', text: routing });
               }
             } else {
@@ -749,7 +740,6 @@ export class SessionRuntime {
             dshSessionId: options.sessionId,
             acpSessionId: this.#activeAcpSessionId ?? '',
             rawModelId: targetRawModelId,
-            syncedMessageCount: options.messages.length + 1,
             toolsFingerprint: toolsFp,
             historyPrefixDigest,
           };
@@ -1034,16 +1024,18 @@ export class SessionRuntime {
   }
 
   async #openFreshSession(
+    client: AcpWorkerClient,
     cfg: ResolvedAgyAcpConfig,
     tools: readonly ToolSchema[] | undefined,
   ): Promise<AcpNewSessionResult> {
     if (this.#activeAcpSessionId) {
-      await this.#client!.closeSession(this.#activeAcpSessionId);
+      await client.closeSession(this.#activeAcpSessionId);
       this.#clearActiveSessionState();
     }
     // A host switch disposes the endpoint along with the old session state; always hand
     // `session/new` the endpoint that is current *after* the switch.
     const { created } = await this.#createSessionOnUsableHost(
+      client,
       cfg,
       async () => this.#ensureEndpoint(cfg, tools),
       true,
@@ -1059,22 +1051,23 @@ export class SessionRuntime {
    * retried exactly once on a fresh host. `session/prompt` is never retried.
    */
   async #createSessionOnUsableHost(
+    client: AcpWorkerClient,
     cfg: ResolvedAgyAcpConfig,
     endpoint: () => Promise<McpSessionEndpoint | undefined>,
     rebind: boolean,
   ): Promise<{ client: AcpWorkerClient; created: AcpNewSessionResult }> {
-    let client = this.#client!;
-    if (this.#transport.probeAndRetire(client)) {
-      client = await this.#transport.get(cfg);
-      if (rebind) this.#switchClient(client);
+    let host = client;
+    if (this.#transport.probeAndRetire(host)) {
+      host = await this.#transport.get(cfg);
+      if (rebind) this.#switchClient(host);
     }
     try {
-      return { client, created: await client.createSession({ endpoint: await endpoint(), cwd: cfg.workingDirectory }) };
+      return { client: host, created: await host.createSession({ endpoint: await endpoint(), cwd: cfg.workingDirectory }) };
     } catch (error) {
       if (!isStaleHostSpawnError(error)) throw error;
       this.#transport.retire(
-        client,
-        `session/new failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
+        host,
+        `session/new failed: ${redactSensitive(errorMessage(error))}`,
       );
       const fresh = await this.#transport.get(cfg);
       if (rebind) this.#switchClient(fresh);
@@ -1085,9 +1078,10 @@ export class SessionRuntime {
     }
   }
 
-  async #ensureCatalog(cfg: ResolvedAgyAcpConfig): Promise<void> {
+  async #ensureCatalog(client: AcpWorkerClient, cfg: ResolvedAgyAcpConfig): Promise<void> {
     if (this.#catalog.snapshot?.rawModels.length) return;
-    const { client, created: probe } = await this.#createSessionOnUsableHost(
+    const { client: probeHost, created: probe } = await this.#createSessionOnUsableHost(
+      client,
       cfg,
       async () => undefined,
       false,
@@ -1095,7 +1089,7 @@ export class SessionRuntime {
     try {
       if (probe.availableModels.length) this.#catalog.update(probe.availableModels, probe.tier);
     } finally {
-      await client.closeSession(probe.sessionId);
+      await probeHost.closeSession(probe.sessionId);
       await this.#storageGc.deleteSessionFiles([probe.sessionId]);
     }
   }
@@ -1110,15 +1104,15 @@ export class SessionRuntime {
     if (!sessionId) throw new Error('Cannot select a model without an active ACP session');
     // Fresh data overrides the shared cache, even if empty. Never probe twice.
     if (fresh) this.#catalog.update(fresh.availableModels, fresh.tier);
-    else await this.#ensureCatalog(cfg);
+    else await this.#ensureCatalog(client, cfg);
     const snapshot = this.#catalog.snapshot;
     if (!snapshot?.rawModels.length) {
       throw new Error('dsh-agy-native: agy returned an empty model catalog; cannot verify the requested model.');
     }
     const targetRawModelId = this.#catalog.resolveRawModelId(options.model, options.reasoningEffort);
-    if (!snapshot.rawModels.some((m) => m.modelId === targetRawModelId)) {
+    if (!snapshot.rawModels.some((model) => model.modelId === targetRawModelId)) {
       throw new Error(
-        `dsh-agy-native: model '${targetRawModelId}' is not available on this Google subscription (${snapshot.tier?.name ?? 'unknown tier'}). Available: ${snapshot.rawModels.map((m) => m.modelId).join(', ')}`,
+        `dsh-agy-native: model '${targetRawModelId}' is not available on this Google subscription (${snapshot.tier?.name ?? 'unknown tier'}). Available: ${snapshot.rawModels.map((model) => model.modelId).join(', ')}`,
       );
     }
     if (this.#activeRawModelId !== targetRawModelId) {
@@ -1145,22 +1139,25 @@ export class SessionRuntime {
         targetClient.cancelPrompt(targetSessionId);
       }
       targetEndpoint?.cancelAllPending('Turn superseded');
+      let settleTimer: NodeJS.Timeout | undefined;
       await Promise.race([
         inFlight.then(
           () => {
             settledInTime = true;
+            clearTimeout(settleTimer);
           },
           () => {
             settledInTime = true;
+            clearTimeout(settleTimer);
           },
         ),
         new Promise<void>((r) => {
-          const timer = setTimeout(r, 5_000);
-          timer.unref?.();
+          settleTimer = setTimeout(r, PROMPT_SETTLE_GRACE_MS);
+          settleTimer.unref?.();
         }),
       ]);
       if (!settledInTime) {
-        this.#logger.warn(`ACP session ${this.id}: prompt did not settle within 5s of session/cancel; closing it anyway`);
+        this.#logger.warn(`ACP session ${this.id}: prompt did not settle within ${PROMPT_SETTLE_GRACE_MS}ms of session/cancel; closing it anyway`);
       }
     } else {
       targetEndpoint?.cancelAllPending('Turn superseded');
@@ -1204,7 +1201,7 @@ export class SessionRuntime {
         })
         .catch((error: unknown) => {
           this.#logger.warn(
-            `ACP session ${this.id}: gap-abort teardown failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
+            `ACP session ${this.id}: gap-abort teardown failed: ${redactSensitive(errorMessage(error))}`,
           );
         });
       this.#pendingGapAbort = teardown;
@@ -1272,7 +1269,7 @@ export class SessionRuntime {
         () => this.#onIdle?.(),
         (error: unknown) => {
           this.#logger.warn(
-            `ACP session ${this.id}: idle disposal failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
+            `ACP session ${this.id}: idle disposal failed: ${redactSensitive(errorMessage(error))}`,
           );
         },
       );
@@ -1306,6 +1303,8 @@ interface AgyPoolOptions {
 }
 
 const DEFAULT_TRANSPORT_IDLE_GRACE_MS = 15_000;
+/** How long a cancelled `session/prompt` gets to settle before its session is closed regardless. */
+const PROMPT_SETTLE_GRACE_MS = 5_000;
 
 /** Multiplex independent DSH conversations over one long-lived ACP connection. */
 export class AgyWorkerPool {
@@ -1396,7 +1395,7 @@ export class AgyWorkerPool {
           await this.#storageGc.deleteSummariesIfStale();
         }, (error: unknown) => {
         this.#logger.warn(
-          `idle agy host disposal failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`,
+          `idle agy host disposal failed: ${redactSensitive(errorMessage(error))}`,
         );
       });
     }, this.#transportIdleGraceMs);
@@ -1463,7 +1462,10 @@ export class AgyWorkerPool {
         const replay = extractReplayMetadata(options.messages[i]!);
         if (!replay) continue;
         for (const [candidate, runtime] of this.#sessions) {
-          if (typeof candidate === 'symbol' && runtime.activeAcpSessionId === replay.acpSessionId) key = candidate;
+          if (typeof candidate === 'symbol' && runtime.activeAcpSessionId === replay.acpSessionId) {
+            key = candidate;
+            break;
+          }
         }
         break;
       }
@@ -1529,6 +1531,3 @@ export class AgyWorkerPool {
     this.#transport = this.#makeTransport();
   }
 }
-
-// Preserve the public constructor exported by ./core.
-export { SessionRuntime as AgyWorkerSlot };

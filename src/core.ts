@@ -21,7 +21,6 @@ export {
 
 export {
   hostExeMismatch,
-  isStaleHostSpawnError,
   STRIPPED_AUTH_ENV_KEYS,
   createSanitizedAgyEnv,
   resolveAgyBinary,
@@ -29,11 +28,8 @@ export {
 } from './binary.js';
 
 export {
-  AGY_PRE_CHECKPOINT_CONTEXT_CAP,
   AgyModelCatalog,
   buildCatalogEntries,
-  clampEffectiveContextWindow,
-  defaultContextWindowForModel,
   familyIdOf,
   type AgyModelCatalogOptions,
   type CatalogPolicy,
@@ -63,9 +59,11 @@ export {
 } from './mcp-bridge.js';
 
 export {
+  AcpRpcError,
   AcpWorkerClient,
   classifyInBandAgyApiError,
   isInBandStreamInterruptedNotice,
+  isStaleHostSpawnError,
   type AcpAgentCapabilitiesSummary,
   type AcpNewSessionResult,
   type AcpStreamCallbacks,
@@ -98,7 +96,6 @@ export {
   GEMINI_DUMMY_THOUGHT_SIGNATURE,
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
-  plannerPayloadHasToolCalls,
   splitMessagesForTrajectorySync,
   type ConvertedAgyStep,
   type ConvertedAgyToolCall,
@@ -106,7 +103,7 @@ export {
 
 export {
   AgyWorkerPool,
-  AgyWorkerSlot,
+  SessionRuntime,
   SharedTransport,
   diffTurnUsage,
   mapAcpUsageToDsh,
@@ -120,5 +117,4 @@ export {
   DEFAULT_PROVIDER_ID,
   DEFAULT_PROVIDER_NAME,
   resolveAgyAcpConfig,
-  unwrapVolatileConfig,
 } from './config.js';

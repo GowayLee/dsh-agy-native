@@ -8,7 +8,7 @@ import {
   QUOTA_EXCEEDED_CODE,
 } from '@deepseek-ai/dsh-llm';
 import { createSanitizedAgyEnv, hostExeMismatch } from './binary.js';
-import { redactSensitive, summarizeStderr } from './logging.js';
+import { errorMessage, redactSensitive, summarizeStderr } from './logging.js';
 import { MCP_SERVER_NAME, type McpSessionEndpoint } from './mcp-bridge.js';
 import { VERSION } from './version.js';
 import type {
@@ -21,13 +21,19 @@ import type {
 
 const MAX_NDJSON_LINE_BYTES = 32 * 1024 * 1024; // 32 MiB (avoids 256 KiB model-catalog overflow)
 const MAX_STDERR_TAIL_CHARS = 4096;
+/** Best-effort teardown must not wait out a whole request timeout on a hung close. */
+const CLOSE_SESSION_TIMEOUT_MS = 3000;
+/** SIGKILL grace after SIGTERM. */
+const SIGKILL_GRACE_MS = 1500;
+/** An orphaned `--process-per-session` worker that inherited stdout would never deliver 'end'. */
+const EXIT_DRAIN_CAP_MS = 2000;
 
 /**
  * Matches in-band upstream API failure banners emitted by `agy`'s internal `run.go` retry loop,
  * e.g. `⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...`
  */
 const IN_BAND_API_ERROR_RE =
-  /^\s*⚠\s*(?:API error \(attempt (\d+)\):\s*)?((?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|TOS_VIOLATION|UNAUTHENTICATED|INVALID_ARGUMENT)\s*\(code \d+\):[^\n]*)/i;
+  /^\s*⚠\s*(?:API error \(attempt \d+\):\s*)?((?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|TOS_VIOLATION|UNAUTHENTICATED|INVALID_ARGUMENT)\s*\(code \d+\):[^\n]*)/i;
 
 /**
  * Matches standalone in-band transient stream-interruption banners emitted by `agy`'s internal
@@ -43,7 +49,7 @@ export function isInBandStreamInterruptedNotice(chunkText: string): boolean {
 export function classifyInBandAgyApiError(chunkText: string): HarnessError | undefined {
   const match = IN_BAND_API_ERROR_RE.exec(chunkText);
   if (!match) return undefined;
-  const detail = match[2]!.trim();
+  const detail = match[1]!.trim();
   const upper = detail.toUpperCase();
   if (upper.includes('UNAUTHENTICATED')) {
     return new HarnessError(
@@ -53,10 +59,8 @@ export function classifyInBandAgyApiError(chunkText: string): HarnessError | und
   }
   if (
     upper.includes('RESOURCE_EXHAUSTED') ||
-    upper.includes('429') ||
     upper.includes('TOS_VIOLATION') ||
-    upper.includes('PERMISSION_DENIED') ||
-    upper.includes('403')
+    upper.includes('PERMISSION_DENIED')
   ) {
     return new HarnessError(
       `Antigravity upstream quota/policy rejection (circuit breaker tripped on attempt 1 to prevent retry storm): ${detail}`,
@@ -80,6 +84,33 @@ function createDeferred<T>(): Deferred<T> {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** A JSON-RPC error response from `agy`; `code` is the wire code (`-32603`, `-32000`, …). */
+export class AcpRpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.code = code;
+    this.data = data;
+  }
+}
+
+/**
+ * Whether a `session/new` rejection means the host could not fork/exec a worker (stale or
+ * missing host binary). Only this -32603 flavour is worth one retry on a fresh host;
+ * configuration failures such as `language server failed to start` are not.
+ */
+export function isStaleHostSpawnError(error: unknown): boolean {
+  return error instanceof AcpRpcError && error.code === -32603 && /fork\/exec|starting worker/i.test(error.message);
+}
+
+/** A request as handed to agy: its wire id and the promise of its response. */
+interface SentRpc<T> {
+  id: number;
+  promise: Promise<T>;
 }
 
 export interface AcpAgentCapabilitiesSummary {
@@ -110,7 +141,34 @@ interface JsonRpcWireMessage {
   method?: string;
   params?: Record<string, unknown>;
   result?: unknown;
-  error?: { code?: number; message?: string; data?: unknown };
+  /** JSON-RPC 2.0 requires both `code` and `message` on an error object. */
+  error?: { code: number; message: string; data?: unknown };
+}
+
+/** The `initialize` fields this adapter reads; everything else agy reports is ignored. */
+interface InitializeResult {
+  protocolVersion?: number;
+  agentInfo?: { version?: string };
+  agentCapabilities?: {
+    loadSession?: boolean;
+    promptCapabilities?: { image?: boolean };
+    sessionCapabilities?: { load?: unknown; resume?: unknown };
+    _meta?: { antigravity?: { systemPrompt?: { append?: boolean } } };
+  };
+}
+
+/** Wire shape of `session/new`; `AcpNewSessionResult` is the flattened form callers consume. */
+interface SessionNewWireResult {
+  sessionId: string;
+  models?: {
+    currentModelId?: string;
+    availableModels?: AcpAvailableModel[];
+  };
+  _meta?: {
+    antigravity?: {
+      tier?: AcpSubscriptionTier;
+    };
+  };
 }
 
 /**
@@ -177,8 +235,8 @@ export class AcpWorkerClient {
   }
 
   /** Observe process-level fatal closes (crash, spawn failure) in addition to RPC rejection. */
-  set onFatalClose(handler: ((error: Error, client: AcpWorkerClient) => void) | undefined) {
-    this.#onFatalClose = handler;
+  set onFatalClose(listener: ((error: Error, client: AcpWorkerClient) => void) | undefined) {
+    this.#onFatalClose = listener;
   }
 
   /**
@@ -202,10 +260,8 @@ export class AcpWorkerClient {
 
   async start(): Promise<AcpAgentCapabilitiesSummary> {
     if (this.#capabilities && this.alive) return this.#capabilities;
-    if (this.#closed) {
-      throw this.#closeError ?? new Error('dsh-agy-native: worker client already closed');
-    }
-
+    // Set on 'exit' before the fatal close, so a host still draining its stdout is never re-spawned under this client.
+    if (this.#closeError) throw this.#closeError;
     return this.#starting ??= this.#initialize();
   }
 
@@ -228,11 +284,23 @@ export class AcpWorkerClient {
     });
 
     proc.on('exit', (code, signal) => {
-      this.#handleFatalClose(
-        new Error(
-          `Antigravity CLI exited unexpectedly (code=${String(code)}, signal=${String(signal)})${this.#stderrSuffix()}`,
-        ),
+      if (this.#closed) return;
+      const error = new Error(
+        `Antigravity CLI exited unexpectedly (code=${String(code)}, signal=${String(signal)})${this.#stderrSuffix()}`,
       );
+      // 'exit' precedes stdout EOF: let the 'end' flush dispatch agy's last frame before pending RPCs get this generic reason.
+      this.#closeError = error;
+      const close = () => this.#handleFatalClose(error);
+      if (proc.stdout.readableEnded) {
+        close();
+        return;
+      }
+      const cap = setTimeout(close, EXIT_DRAIN_CAP_MS);
+      cap.unref();
+      proc.stdout.once('end', () => {
+        clearTimeout(cap);
+        close();
+      });
     });
 
     proc.stdin.on('error', (err) => {
@@ -241,7 +309,7 @@ export class AcpWorkerClient {
 
     this.#attachStdoutReader(proc);
 
-    const initResult = (await this.#rpc(
+    const initResult = await this.#rpc<InitializeResult>(
       'initialize',
       {
         protocolVersion: 1,
@@ -249,29 +317,16 @@ export class AcpWorkerClient {
         clientCapabilities: {},
       },
       this.#startupTimeoutMs,
-    )) as {
-      protocolVersion?: number;
-      agentCapabilities?: Record<string, unknown>;
-      agentInfo?: { version?: string };
-    };
-    this.#agentVersion = initResult?.agentInfo?.version;
+    ).promise;
+    this.#agentVersion = initResult.agentInfo?.version;
 
-    const caps = initResult?.agentCapabilities ?? {};
-    const promptCaps = (caps.promptCapabilities ?? {}) as Record<string, unknown>;
-    const sessionCaps = (caps.sessionCapabilities ?? caps.session_capabilities ?? {}) as Record<
-      string,
-      unknown
-    >;
-    const metaAgy = (((caps._meta as Record<string, unknown> | undefined)?.antigravity ??
-      {}) as Record<string, unknown>);
-    const sysPromptCap = (metaAgy.systemPrompt ?? {}) as Record<string, unknown>;
-
+    const caps = initResult.agentCapabilities ?? {};
     this.#capabilities = {
-      protocolVersion: initResult?.protocolVersion ?? 1,
-      image: Boolean(promptCaps.image),
-      loadSession: Boolean(caps.loadSession || caps.load_session || sessionCaps.load),
-      resumeSession: Boolean(sessionCaps.resume),
-      systemPromptAppend: Boolean(sysPromptCap.append),
+      protocolVersion: initResult.protocolVersion ?? 1,
+      image: Boolean(caps.promptCapabilities?.image),
+      loadSession: Boolean(caps.loadSession || caps.sessionCapabilities?.load),
+      resumeSession: Boolean(caps.sessionCapabilities?.resume),
+      systemPromptAppend: Boolean(caps._meta?.antigravity?.systemPrompt?.append),
     };
     return this.#capabilities;
   }
@@ -287,34 +342,11 @@ export class AcpWorkerClient {
   }): Promise<AcpNewSessionResult> {
     await this.start();
 
-    const hasTools = Boolean(opts.endpoint?.hasTools);
-    const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
-
-    const antigravityMeta: Record<string, unknown> = {
-      enabledTools: [],
-      eagerMcpServers: hasTools ? [MCP_SERVER_NAME] : [],
-    };
-
-    const res = (await this.#rpc(
+    const res = await this.#rpc<SessionNewWireResult>(
       'session/new',
-      {
-        cwd: opts.cwd ?? this.#cwd,
-        mcpServers,
-        _meta: { antigravity: antigravityMeta },
-      },
+      this.#sessionInitParams(opts.endpoint, opts.cwd),
       this.#startupTimeoutMs,
-    )) as {
-      sessionId: string;
-      models?: {
-        currentModelId?: string;
-        availableModels?: AcpAvailableModel[];
-      };
-      _meta?: {
-        antigravity?: {
-          tier?: AcpSubscriptionTier;
-        };
-      };
-    };
+    ).promise;
 
     this.#sessions.set(res.sessionId, { endpoint: opts.endpoint });
     return {
@@ -356,35 +388,36 @@ export class AcpWorkerClient {
     opts: { sessionId: string; endpoint?: McpSessionEndpoint; cwd?: string },
   ): Promise<void> {
     await this.start();
-    const hasTools = Boolean(opts.endpoint?.hasTools);
-    const mcpServers = hasTools && opts.endpoint ? [opts.endpoint.toAcpMcpServerConfig()] : [];
-
-    const antigravityMeta: Record<string, unknown> = {
-      enabledTools: [],
-      eagerMcpServers: hasTools ? [MCP_SERVER_NAME] : [],
-    };
-
     if (this.#sessions.has(opts.sessionId)) throw new Error('ACP session is already attached');
     this.#sessions.set(opts.sessionId, { endpoint: opts.endpoint });
     try {
       await this.#rpc(
         method,
-        {
-          sessionId: opts.sessionId,
-          cwd: opts.cwd ?? this.#cwd,
-          mcpServers,
-          _meta: { antigravity: antigravityMeta },
-        },
+        { sessionId: opts.sessionId, ...this.#sessionInitParams(opts.endpoint, opts.cwd) },
         this.#startupTimeoutMs,
-      );
+      ).promise;
     } catch (error) {
       this.#sessions.delete(opts.sessionId);
       throw error;
     }
   }
 
+  /** `session/new`, `session/resume` and `session/load` all take the same cwd and MCP wiring. */
+  #sessionInitParams(endpoint: McpSessionEndpoint | undefined, cwd: string | undefined): Record<string, unknown> {
+    return {
+      cwd: cwd ?? this.#cwd,
+      mcpServers: endpoint?.hasTools ? [endpoint.toAcpMcpServerConfig()] : [],
+      _meta: {
+        antigravity: {
+          enabledTools: [],
+          eagerMcpServers: endpoint?.hasTools ? [MCP_SERVER_NAME] : [],
+        },
+      },
+    };
+  }
+
   async setModel(sessionId: string, rawModelId: string): Promise<void> {
-    await this.#rpc('session/set_model', { sessionId, modelId: rawModelId }, this.#startupTimeoutMs);
+    await this.#rpc('session/set_model', { sessionId, modelId: rawModelId }, this.#startupTimeoutMs).promise;
   }
 
   setStreamCallbacks(sessionId: string, callbacks?: AcpStreamCallbacks): void {
@@ -397,26 +430,21 @@ export class AcpWorkerClient {
    * an MCP tool on this session’s endpoint, this promise remains pending until all MCP tool calls
    * in the turn have resolved and `agy` finishes its final response (or is cancelled).
    */
-  prompt(
+  async prompt(
     sessionId: string,
     parts: readonly AcpPromptPart[],
     timeoutMs?: number,
   ): Promise<AcpPromptResponse> {
-    const nextRpcId = this.#rpcId + 1;
     const session = this.#sessions.get(sessionId);
-    if (!session) return Promise.reject(new Error('ACP session is not attached'));
-    session.promptId = nextRpcId;
-    return (
-      this.#rpc(
-        'session/prompt',
-        {
-          sessionId,
-          prompt: parts,
-        },
-        timeoutMs,
-      ) as Promise<AcpPromptResponse>
-    ).finally(() => {
-      if (session.promptId === nextRpcId) {
+    if (!session) throw new Error('ACP session is not attached');
+    const { id, promise } = this.#rpc<AcpPromptResponse>(
+      'session/prompt',
+      { sessionId, prompt: parts },
+      timeoutMs,
+    );
+    session.promptId = id;
+    return promise.finally(() => {
+      if (session.promptId === id) {
         session.promptId = undefined;
       }
     });
@@ -425,21 +453,17 @@ export class AcpWorkerClient {
   /** Request graceful cancellation of an in-flight `session/prompt` turn. */
   cancelPrompt(sessionId: string): void {
     if (!this.alive) return;
-    try {
-      this.#writeJsonRpc({
-        method: 'session/cancel',
-        params: { sessionId },
-      });
-    } catch {
-      // Ignore write failure on dying stream
-    }
+    this.#writeJsonRpc({
+      method: 'session/cancel',
+      params: { sessionId },
+    });
   }
 
   async closeSession(sessionId: string): Promise<void> {
     this.#sessions.delete(sessionId);
     if (!this.alive) return;
     try {
-      await this.#rpc('session/close', { sessionId }, 3000);
+      await this.#rpc('session/close', { sessionId }, CLOSE_SESSION_TIMEOUT_MS).promise;
     } catch {
       // Best-effort session cleanup
     }
@@ -453,15 +477,16 @@ export class AcpWorkerClient {
     this.#proc = undefined;
     if (proc && proc.exitCode === null) {
       proc.kill('SIGTERM');
-      await Promise.race([
-        new Promise<void>((resolve) => proc.once('exit', () => resolve())),
-        new Promise<void>((resolve) =>
-          setTimeout(() => {
-            if (proc.exitCode === null) proc.kill('SIGKILL');
-            resolve();
-          }, 1500),
-        ),
-      ]);
+      await new Promise<void>((resolve) => {
+        const grace = setTimeout(() => {
+          if (proc.exitCode === null) proc.kill('SIGKILL');
+          resolve();
+        }, SIGKILL_GRACE_MS);
+        proc.once('exit', () => {
+          clearTimeout(grace);
+          resolve();
+        });
+      });
     }
     if (this.#tempCwd) {
       try {
@@ -535,13 +560,13 @@ export class AcpWorkerClient {
   }
 
   #handleIncomingMessage(msg: JsonRpcWireMessage): void {
-    const sessionId = msg.params?.sessionId;
-    const session = typeof sessionId === 'string' ? this.#sessions.get(sessionId) : undefined;
     if (msg.method === 'session/request_permission') {
       const params = (msg.params ?? {}) as {
         toolCall?: { name?: string; rawInput?: Record<string, unknown> };
         options?: Array<{ kind?: string; optionId?: string }>;
       };
+      const sessionId = msg.params?.sessionId;
+      const session = typeof sessionId === 'string' ? this.#sessions.get(sessionId) : undefined;
       // Only tools this session registered on the DSH MCP bridge are ever approved; every
       // other request (agy built-ins, ambient MCP servers) is rejected once.
       const allowed = Boolean(
@@ -563,7 +588,10 @@ export class AcpWorkerClient {
     }
 
     if (msg.method === 'session/update') {
-      if (!session || typeof sessionId !== 'string' || session.promptId === undefined) return;
+      const sessionId = msg.params?.sessionId;
+      if (typeof sessionId !== 'string') return;
+      const session = this.#sessions.get(sessionId);
+      if (!session || session.promptId === undefined) return;
       const update = (msg.params?.update ?? {}) as {
         sessionUpdate?: string;
         content?: { type?: string; text?: string };
@@ -623,12 +651,9 @@ export class AcpWorkerClient {
       if (!pending) return;
       this.#pendingRpcs.delete(msg.id);
       if (msg.error) {
-        const errMsg = redactSensitive(msg.error.message || JSON.stringify(msg.error));
+        const detail = msg.error.message || JSON.stringify(msg.error);
         pending.reject(
-          Object.assign(new Error(`ACP RPC error (${String(msg.error.code ?? 'unknown')}): ${errMsg}`), {
-            code: msg.error.code,
-            data: msg.error.data,
-          }),
+          new AcpRpcError(msg.error.code, `ACP RPC error (${msg.error.code}): ${redactSensitive(detail)}`, msg.error.data),
         );
       } else {
         pending.resolve(msg.result);
@@ -636,10 +661,8 @@ export class AcpWorkerClient {
     }
   }
 
-  #rpc(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
-    if (!this.alive || !this.#proc) {
-      return Promise.reject(this.#closeError ?? new Error('dsh-agy-native: worker is not running'));
-    }
+  #rpc<T>(method: string, params: Record<string, unknown>, timeoutMs?: number): SentRpc<T> {
+    if (!this.alive) throw this.#closeError ?? new Error('dsh-agy-native: worker is not running');
     const id = ++this.#rpcId;
     const deferred = createDeferred<unknown>();
     this.#pendingRpcs.set(id, deferred);
@@ -653,40 +676,33 @@ export class AcpWorkerClient {
       }, timeoutMs);
     }
 
-    try {
-      this.#writeJsonRpc({ id, method, params });
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      this.#pendingRpcs.delete(id);
-      return Promise.reject(err);
-    }
-
-    return deferred.promise.finally(() => {
-      if (timer) clearTimeout(timer);
-    });
+    this.#writeJsonRpc({ id, method, params });
+    return {
+      id,
+      // `T` is the caller's claim about the wire shape; nothing on this side can verify it.
+      promise: deferred.promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }) as Promise<T>,
+    };
   }
 
   /** Serialised stdin writes: a frame is only handed to the pipe after the previous one flushed. */
   #writeQueue: Promise<void> = Promise.resolve();
 
   #writeJsonRpc(payload: Record<string, unknown>): void {
-    if (!this.#proc || this.#closed) {
-      throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
-    }
+    if (this.#closeError) throw this.#closeError;
     const line = JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n';
     this.#writeQueue = this.#writeQueue
       .then(() => this.#writeLine(line))
       .catch((err: unknown) => {
         // A broken pipe ends the host like a crash would; later writes then fail fast.
-        this.#handleFatalClose(
-          new Error(`Antigravity stdin write failed: ${err instanceof Error ? err.message : String(err)}`),
-        );
+        this.#handleFatalClose(new Error(`Antigravity stdin write failed: ${errorMessage(err)}`));
       });
   }
 
   async #writeLine(line: string): Promise<void> {
     const stdin = this.#proc?.stdin;
-    if (!stdin || this.#closed) {
+    if (!stdin || this.#closeError) {
       throw this.#closeError ?? new Error('dsh-agy-native: cannot write to closed worker');
     }
     // `write() === false` means the pipe is full: wait for `drain` instead of buffering blindly.

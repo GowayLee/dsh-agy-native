@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { LlmModelBadge, LlmModelInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm';
-import type { AgyLogger } from './logging.js';
+import { DEFAULT_MAX_CONTEXT_WINDOW } from './config.js';
+import { errorMessage, type AgyLogger } from './logging.js';
 import {
   EFFORT_ORDER,
   type AcpAvailableModel,
@@ -28,32 +29,36 @@ const EFFORT_PATTERN = EFFORT_ORDER.join('|');
 const EFFORT_SUFFIX_RE = new RegExp(`^(.+)-(${EFFORT_PATTERN})$`, 'i');
 const PAREN_EFFORT_NAME_RE = new RegExp(`\\s*\\((${EFFORT_PATTERN})\\)\\s*$`, 'i');
 
-/**
- * Default effective context window cap advertised to DSH so DSH's own visible compaction
- * (`0.8 × 500k = 400k`) runs cleanly before `agy` hits its silent ~500k internal `CHECKPOINT`.
- */
-export const AGY_PRE_CHECKPOINT_CONTEXT_CAP = 500_000;
-
-export function clampEffectiveContextWindow(
-  rawWindow: number,
-  maxContextWindow = AGY_PRE_CHECKPOINT_CONTEXT_CAP,
-): number {
-  const safeRaw = Math.max(1, Math.round(rawWindow));
-  if (maxContextWindow > 0) {
-    return Math.min(safeRaw, Math.round(maxContextWindow));
-  }
-  return safeRaw;
+function clampEffectiveContextWindow(rawWindow: number, maxContextWindow: number): number {
+  return maxContextWindow > 0 ? Math.min(rawWindow, maxContextWindow) : rawWindow;
 }
 
-export function defaultContextWindowForModel(
-  modelId: string,
-  maxContextWindow = AGY_PRE_CHECKPOINT_CONTEXT_CAP,
-): number {
+function defaultContextWindowForModel(modelId: string): number {
   const lower = modelId.toLowerCase();
   let raw = 131_072;
   if (lower.startsWith('gemini-')) raw = 1_048_576;
   else if (lower.startsWith('claude-')) raw = 200_000;
-  return clampEffectiveContextWindow(raw, maxContextWindow);
+  return raw;
+}
+
+/** One window rule for every route: a `models[]` row's absolute window, else the observed `usage_update.size` (raw ID, then family), else the family default, capped by `maxContextWindow`. */
+function effectiveContextWindow(
+  policy: CatalogPolicy,
+  observedContextWindows: ReadonlyMap<string, number> | undefined,
+  familyId: string,
+  rawModelId: string,
+): number {
+  const absolute = policy.models.find((rule) => rule.id === familyId)?.contextWindow;
+  if (absolute) return absolute;
+  const rawWindow =
+    observedContextWindows?.get(rawModelId) ??
+    observedContextWindows?.get(familyId) ??
+    defaultContextWindowForModel(familyId);
+  return clampEffectiveContextWindow(rawWindow, policy.maxContextWindow);
+}
+
+function isEffortSlug(value: string): value is AgyEffortSlug {
+  return EFFORT_ORDER.some((slug) => slug === value);
 }
 
 /** Family a raw `agy` modelId belongs to: `gemini-4-neon-xhigh` → `gemini-4-neon`; any other ID is its own family. */
@@ -69,10 +74,6 @@ function chooseDefaultEffort(
 ): AgyEffortSlug {
   if (familyId.includes('hydrogen') && efforts.has('high')) return 'high';
   if (efforts.has('medium')) return 'medium';
-  if (efforts.has(firstSeen)) return firstSeen;
-  for (const slug of EFFORT_ORDER) {
-    if (efforts.has(slug)) return slug;
-  }
   return firstSeen;
 }
 
@@ -106,16 +107,6 @@ export function buildCatalogEntries(
   policy: CatalogPolicy,
   observedContextWindows?: ReadonlyMap<string, number>,
 ): CatalogModelEntry[] {
-  /** A `models[]` row's absolute window bypasses the cap; everything else is capped. */
-  const windowOf = (familyId: string, defaultRawId: string): number => {
-    const absolute = policy.models.find((rule) => rule.id === familyId)?.contextWindow;
-    if (absolute) return absolute;
-    const raw =
-      observedContextWindows?.get(defaultRawId) ??
-      observedContextWindows?.get(familyId) ??
-      defaultContextWindowForModel(familyId, 0);
-    return clampEffectiveContextWindow(raw, policy.maxContextWindow);
-  };
   interface DraftGroup {
     familyId: string;
     baseName: string;
@@ -127,9 +118,9 @@ export function buildCatalogEntries(
   const orderedKeys: string[] = [];
   const groups = new Map<string, DraftGroup>();
 
-  for (const raw of rawModels) {
-    if (!raw.modelId) continue;
-    const match = EFFORT_SUFFIX_RE.exec(raw.modelId);
+  for (const rawModel of rawModels) {
+    if (!rawModel.modelId) continue;
+    const match = EFFORT_SUFFIX_RE.exec(rawModel.modelId);
     if (match) {
       const familyId = match[1]!;
       const effort = match[2]!.toLowerCase() as AgyEffortSlug;
@@ -137,7 +128,7 @@ export function buildCatalogEntries(
       if (!group) {
         group = {
           familyId,
-          baseName: (raw.name || familyId).replace(PAREN_EFFORT_NAME_RE, '').trim(),
+          baseName: (rawModel.name || familyId).replace(PAREN_EFFORT_NAME_RE, '').trim(),
           rawItems: [],
           efforts: new Map(),
           firstEffort: effort,
@@ -145,15 +136,15 @@ export function buildCatalogEntries(
         groups.set(familyId, group);
         orderedKeys.push(familyId);
       }
-      group.rawItems.push(raw);
-      group.efforts.set(effort, raw.modelId);
+      group.rawItems.push(rawModel);
+      group.efforts.set(effort, rawModel.modelId);
     } else {
-      const key = `standalone:${raw.modelId}`;
+      const key = `standalone:${rawModel.modelId}`;
       if (!groups.has(key)) {
         groups.set(key, {
-          familyId: raw.modelId,
-          baseName: raw.name || raw.modelId,
-          rawItems: [raw],
+          familyId: rawModel.modelId,
+          baseName: rawModel.name || rawModel.modelId,
+          rawItems: [rawModel],
           efforts: new Map(),
         });
         orderedKeys.push(key);
@@ -174,28 +165,26 @@ export function buildCatalogEntries(
       const defaultEffort = resolveDefaultEffort(
         group.familyId,
         sortedEfforts,
-        group.firstEffort ?? 'medium',
+        group.firstEffort!,
         requested ?? policy.reasoning,
       );
-      const defaultRawId = sortedEfforts.get(defaultEffort) ?? group.rawItems[0]!.modelId;
+      const defaultRawId = sortedEfforts.get(defaultEffort)!;
 
       entries.push({
         id: group.familyId,
         name: group.baseName,
-        description: group.rawItems[0]?.description,
+        description: group.rawItems[0]!.description,
         effortToRawModelId: sortedEfforts,
         defaultEffort,
-        contextWindow: windowOf(group.familyId, defaultRawId),
+        contextWindow: effectiveContextWindow(policy, observedContextWindows, group.familyId, defaultRawId),
       });
     } else {
-      const raw = group.rawItems[0]!;
+      const rawModel = group.rawItems[0]!;
       entries.push({
-        id: raw.modelId,
-        name: raw.name || raw.modelId,
-        description: raw.description,
-        effortToRawModelId: new Map(),
-        standaloneRawModelId: raw.modelId,
-        contextWindow: windowOf(raw.modelId, raw.modelId),
+        id: rawModel.modelId,
+        name: rawModel.name || rawModel.modelId,
+        description: rawModel.description,
+        contextWindow: effectiveContextWindow(policy, observedContextWindows, rawModel.modelId, rawModel.modelId),
       });
     }
   }
@@ -213,7 +202,7 @@ function tierBadge(tier?: AcpSubscriptionTier): LlmModelBadge | undefined {
 
 export interface AgyModelCatalogOptions {
   cacheDir?: string;
-  /** Current policy, re-read on every build so volatile config edits apply without a restart. */
+  /** Current policy, re-read on every build so volatile config edits apply without a restart; without one every family is exposed at the default cap. */
   getPolicy?: () => CatalogPolicy;
   logger?: AgyLogger;
   /** Fires whenever what `toLlmModelInfos()` exposes (ids, order, windows, defaults) or the tier changes. */
@@ -237,17 +226,16 @@ export class AgyModelCatalog {
   /** `family:level` pairs already reported as ignored, so one misconfigured row warns once per process. */
   readonly #warnedDefaultEfforts = new Set<string>();
 
-  constructor(opts?: string | AgyModelCatalogOptions) {
-    const cacheDir = typeof opts === 'string' ? opts : opts?.cacheDir;
-    this.#getPolicy =
-      (typeof opts === 'object' && opts?.getPolicy) ||
-      (() => ({ models: [], maxContextWindow: AGY_PRE_CHECKPOINT_CONTEXT_CAP }));
-    this.#logger = typeof opts === 'object' ? opts?.logger : undefined;
-    this.#onChange = typeof opts === 'object' ? opts?.onChange : undefined;
+  constructor(opts?: AgyModelCatalogOptions) {
+    this.#getPolicy = opts?.getPolicy || (() => ({ models: [], maxContextWindow: DEFAULT_MAX_CONTEXT_WINDOW }));
+    this.#logger = opts?.logger;
+    this.#onChange = opts?.onChange;
     // Without a cache directory the catalog lives in memory only (tests, programmatic use).
     // The plugin resolves the official DSH cache directory through the host's `dshHomePath`
     // service; this module never guesses a `~/.dsh` location on its own.
-    this.#cacheFilePath = cacheDir ? path.join(cacheDir, 'dsh-agy-native-catalog.json') : undefined;
+    this.#cacheFilePath = opts?.cacheDir
+      ? path.join(opts.cacheDir, 'dsh-agy-native-catalog.json')
+      : undefined;
     this.#loadFromDisk();
   }
 
@@ -266,36 +254,36 @@ export class AgyModelCatalog {
     if (this.#contextWindows.get(modelId) === size && this.#contextWindows.get(familyId) === size) return;
     this.#contextWindows.set(modelId, size);
     this.#contextWindows.set(familyId, size);
-    this.#rebuild();
-    this.#publish();
+    const policy = this.#getPolicy();
+    if (this.#snapshot) {
+      this.#snapshot = { ...this.#snapshot, entries: this.#entriesFor(this.#snapshot.rawModels, policy) };
+    }
+    this.#publish(this.#listedEntries(policy));
   }
 
   update(rawModels: readonly AcpAvailableModel[], tier?: AcpSubscriptionTier): CatalogSnapshot {
     const previous = this.#snapshot;
-    const merged = this.#withPinnedFamilies(rawModels, previous);
+    const policy = this.#getPolicy();
+    const merged = this.#withPinnedFamilies(rawModels, previous, policy);
     const next: CatalogSnapshot = {
       updatedAt: Date.now(),
       tier: tier ?? previous?.tier,
       rawModels: merged,
-      entries: this.#entriesFor(merged),
+      entries: this.#entriesFor(merged, policy),
     };
     this.#snapshot = next;
     this.#saveToDisk(next);
-    this.#publish();
+    this.#publish(this.#listedEntries(policy));
     return next;
   }
 
-  /** Announce the exposed catalog again; true when it differs from what was announced last. */
-  refresh(): boolean {
-    this.#syncPolicy();
-    return this.#publish();
-  }
-
   toLlmModelInfos(provider: string): LlmModelInfo[] {
-    this.#syncPolicy();
+    const policy = this.#syncPolicy();
     if (!this.#snapshot) return [];
     const badge = tierBadge(this.#snapshot.tier);
-    return this.#listedEntries().map((entry) => ({
+    const listed = this.#listedEntries(policy);
+    this.#publish(listed);
+    return listed.map((entry) => ({
       provider,
       id: entry.id,
       name: entry.name,
@@ -312,24 +300,19 @@ export class AgyModelCatalog {
   resolveRawModelId(model: string, reasoningEffort?: string): string {
     this.#syncPolicy();
     const entries = this.#snapshot?.entries ?? [];
-    const family = entries.find((e) => e.id === model);
-    if (family) {
-      if (family.effortToRawModelId.size > 0) {
-        if (reasoningEffort) {
-          const matched = family.effortToRawModelId.get(reasoningEffort.toLowerCase() as AgyEffortSlug);
-          if (matched) return matched;
-        }
-        const fallbackEffort = family.defaultEffort ?? 'medium';
-        return (
-          family.effortToRawModelId.get(fallbackEffort) ??
-          family.effortToRawModelId.values().next().value!
-        );
+    const entry = entries.find((entry) => entry.id === model);
+    if (entry) {
+      if (!('effortToRawModelId' in entry)) return entry.id;
+      if (reasoningEffort) {
+        const slug = reasoningEffort.toLowerCase();
+        const matched = isEffortSlug(slug) ? entry.effortToRawModelId.get(slug) : undefined;
+        if (matched) return matched;
       }
-      return family.standaloneRawModelId ?? family.id;
+      return entry.effortToRawModelId.get(entry.defaultEffort)!;
     }
 
     // Check if caller passed a raw ID directly or if a single-variant model matches base prefix
-    const rawMatch = this.#snapshot?.rawModels.find((m) => m.modelId === model);
+    const rawMatch = this.#snapshot?.rawModels.find((rawModel) => rawModel.modelId === model);
     if (rawMatch) return rawMatch.modelId;
 
     // Only synthesize `${model}-${effort}` when the catalog is loaded and actually
@@ -337,7 +320,7 @@ export class AgyModelCatalog {
     // the base model ID so callers can re-resolve once the catalog is loaded.
     if (this.#snapshot && reasoningEffort && !EFFORT_SUFFIX_RE.test(model)) {
       const candidate = `${model}-${reasoningEffort.toLowerCase()}`;
-      if (this.#snapshot.rawModels.some((m) => m.modelId === candidate)) {
+      if (this.#snapshot.rawModels.some((rawModel) => rawModel.modelId === candidate)) {
         return candidate;
       }
     }
@@ -345,64 +328,52 @@ export class AgyModelCatalog {
   }
 
   toResolvedModelInfo(provider: string, model: string): LlmResolvedModelInfo {
-    this.#syncPolicy();
-    const policy = this.#getPolicy();
+    const policy = this.#syncPolicy();
     const entries = this.#snapshot?.entries ?? [];
-    const family = entries.find((e) => e.id === model);
-    if (family) {
-      const efforts = [...family.effortToRawModelId.keys()].map((slug) => ({
+    const entry = entries.find((entry) => entry.id === model);
+    if (entry) {
+      const base = {
+        provider,
+        id: entry.id,
+        name: entry.name,
+        ...(entry.description ? { description: entry.description } : {}),
+        inputModalities: ['text', 'image'] as const,
+        systemPromptUpdate: 'in-history' as const,
+        context: { contextWindow: entry.contextWindow },
+      };
+      if (!('effortToRawModelId' in entry)) return base;
+      const efforts = [...entry.effortToRawModelId.keys()].map((slug) => ({
         id: ReasoningEffortId(slug),
         name: EFFORT_LABELS[slug].name,
         description: EFFORT_LABELS[slug].description,
       }));
       return {
-        provider,
-        id: family.id,
-        name: family.name,
-        ...(family.description ? { description: family.description } : {}),
-        inputModalities: ['text', 'image'] as const,
-        systemPromptUpdate: 'in-history' as const,
-        context: { contextWindow: family.contextWindow },
-        ...(efforts.length > 0
-          ? {
-              reasoning: {
-                efforts,
-                ...(family.defaultEffort
-                  ? { defaultEffort: ReasoningEffortId(family.defaultEffort) }
-                  : {}),
-              },
-            }
-          : {}),
+        ...base,
+        reasoning: { efforts, defaultEffort: ReasoningEffortId(entry.defaultEffort) },
       };
     }
 
     // Raw model ID passed directly (e.g. `gemini-4-carbon-medium` in subagent config)
-    const raw = this.#snapshot?.rawModels.find((m) => m.modelId === model);
-    const absolute = policy.models.find((rule) => rule.id === familyIdOf(model))?.contextWindow;
-    const rawWindow =
-      this.#contextWindows.get(model) ??
-      this.#contextWindows.get(familyIdOf(model)) ??
-      defaultContextWindowForModel(model, 0);
+    const rawModel = this.#snapshot?.rawModels.find((rawModel) => rawModel.modelId === model);
     return {
       provider,
       id: model,
-      name: raw?.name ?? model,
-      ...(raw?.description ? { description: raw.description } : {}),
+      name: rawModel?.name ?? model,
+      ...(rawModel?.description ? { description: rawModel.description } : {}),
       inputModalities: ['text', 'image'] as const,
       systemPromptUpdate: 'in-history' as const,
       context: {
-        contextWindow: absolute ?? clampEffectiveContextWindow(rawWindow, policy.maxContextWindow),
+        contextWindow: effectiveContextWindow(policy, this.#contextWindows, familyIdOf(model), model),
       },
     };
   }
 
   /** Families DSH may pick: the `models[]` whitelist in its order, or every family when it is empty. */
-  #listedEntries(): readonly CatalogModelEntry[] {
+  #listedEntries(policy: CatalogPolicy): readonly CatalogModelEntry[] {
     const entries = this.#snapshot?.entries ?? [];
-    const { models } = this.#getPolicy();
-    if (models.length === 0) return entries;
+    if (policy.models.length === 0) return entries;
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
-    return models.flatMap((rule) => {
+    return policy.models.flatMap((rule) => {
       const entry = byId.get(rule.id);
       return entry ? [entry] : [];
     });
@@ -419,11 +390,12 @@ export class AgyModelCatalog {
   #withPinnedFamilies(
     rawModels: readonly AcpAvailableModel[],
     previous: CatalogSnapshot | undefined,
+    policy: CatalogPolicy,
   ): AcpAvailableModel[] {
     const merged = [...rawModels];
-    const advertised = new Set(rawModels.map((m) => m.modelId));
-    for (const rule of this.#getPolicy().models) {
-      const familyPresent = rawModels.some((m) => familyIdOf(m.modelId) === rule.id);
+    const advertised = new Set(rawModels.map((rawModel) => rawModel.modelId));
+    for (const rule of policy.models) {
+      const familyPresent = rawModels.some((rawModel) => familyIdOf(rawModel.modelId) === rule.id);
       const known = previous?.entries.find((entry) => entry.id === rule.id);
       if (!known || !previous) {
         if (!familyPresent) {
@@ -431,26 +403,28 @@ export class AgyModelCatalog {
         }
         continue;
       }
-      const rawIds = new Set([known.id, ...known.effortToRawModelId.values()]);
-      const missing = previous.rawModels.filter((m) => rawIds.has(m.modelId) && !advertised.has(m.modelId));
+      const rawIds = new Set([
+        known.id,
+        ...('effortToRawModelId' in known ? known.effortToRawModelId.values() : []),
+      ]);
+      const missing = previous.rawModels.filter((rawModel) => rawIds.has(rawModel.modelId) && !advertised.has(rawModel.modelId));
       if (missing.length === 0) continue;
       merged.push(...missing);
       this.#logger?.warn(
         familyPresent
-          ? `catalog: models[] family '${rule.id}' came back with fewer reasoning levels in this agy catalog probe; kept from the previous catalog: ${missing.map((m) => m.modelId).join(', ')}`
+          ? `catalog: models[] family '${rule.id}' came back with fewer reasoning levels in this agy catalog probe; kept from the previous catalog: ${missing.map((rawModel) => rawModel.modelId).join(', ')}`
           : `catalog: models[] family '${rule.id}' is missing from this agy catalog probe; kept from the previous catalog`,
       );
     }
     return merged;
   }
 
-  /** Entries under the current policy and observed windows; remembers the policy applied and warns once per ignored row default. */
-  #entriesFor(rawModels: readonly AcpAvailableModel[]): CatalogModelEntry[] {
-    const policy = this.#getPolicy();
+  /** Entries under the given policy and observed windows; remembers the policy applied and warns once per ignored row default. */
+  #entriesFor(rawModels: readonly AcpAvailableModel[], policy: CatalogPolicy): CatalogModelEntry[] {
     this.#policySignature = JSON.stringify(policy);
     const entries = buildCatalogEntries(rawModels, policy, this.#contextWindows);
     for (const entry of entries) {
-      if (entry.effortToRawModelId.size === 0) continue;
+      if (!('effortToRawModelId' in entry)) continue;
       // Only a `models[]` row's explicit level is worth a warning; the route-level `reasoning` is a
       // general preference that families without the level simply ignore.
       const requested = policy.models.find((rule) => rule.id === entry.id)?.reasoning;
@@ -465,34 +439,31 @@ export class AgyModelCatalog {
     return entries;
   }
 
-  #rebuild(): void {
-    if (!this.#snapshot) return;
-    this.#snapshot = { ...this.#snapshot, entries: this.#entriesFor(this.#snapshot.rawModels) };
+  /** The current policy, rebuilding the entries first when it changed since they were built (a volatile config edit). */
+  #syncPolicy(): CatalogPolicy {
+    const policy = this.#getPolicy();
+    if (!this.#snapshot || JSON.stringify(policy) === this.#policySignature) return policy;
+    this.#snapshot = { ...this.#snapshot, entries: this.#entriesFor(this.#snapshot.rawModels, policy) };
+    return policy;
   }
 
-  /** Apply a policy that changed since the entries were built (a volatile config edit). */
-  #syncPolicy(): void {
-    if (!this.#snapshot || JSON.stringify(this.#getPolicy()) === this.#policySignature) return;
-    this.#rebuild();
-  }
-
-  /** True when the exposed catalog or tier differs from the last announcement, which then goes out. */
-  #publish(): boolean {
+  /** Announce the exposed catalog when it or the tier differs from the last announcement. */
+  #publish(listed: readonly CatalogModelEntry[]): void {
     const signature = JSON.stringify({
       tier: this.#snapshot?.tier?.name,
-      models: this.#listedEntries().map((entry) => [
+      models: listed.map((entry) => [
         entry.id,
         entry.name,
         entry.description ?? null,
         entry.contextWindow,
-        entry.defaultEffort ?? null,
-        ...entry.effortToRawModelId.keys(),
+        ...('effortToRawModelId' in entry
+          ? [entry.defaultEffort, ...entry.effortToRawModelId.keys()]
+          : []),
       ]),
     });
-    if (signature === this.#exposed) return false;
+    if (signature === this.#exposed) return;
     this.#exposed = signature;
     this.#onChange?.();
-    return true;
   }
 
   #loadFromDisk(): void {
@@ -509,12 +480,12 @@ export class AgyModelCatalog {
         updatedAt: parsed.updatedAt ?? Date.now(),
         tier: parsed.tier,
         rawModels: parsed.rawModels,
-        entries: this.#entriesFor(parsed.rawModels),
+        entries: this.#entriesFor(parsed.rawModels, this.#getPolicy()),
       };
     } catch (error) {
       // Pinned families rely on this cache: losing it must be visible.
       this.#logger?.warn(
-        `catalog: cache ${this.#cacheFilePath} is unreadable (${error instanceof Error ? error.message : String(error)}); starting without a previous catalog`,
+        `catalog: cache ${this.#cacheFilePath} is unreadable (${errorMessage(error)}); starting without a previous catalog`,
       );
     }
   }
@@ -541,7 +512,7 @@ export class AgyModelCatalog {
       fs.renameSync(tmpPath, this.#cacheFilePath);
     } catch (error) {
       this.#logger?.warn(
-        `catalog: could not write cache ${this.#cacheFilePath}: ${error instanceof Error ? error.message : String(error)}`,
+        `catalog: could not write cache ${this.#cacheFilePath}: ${errorMessage(error)}`,
       );
     }
   }

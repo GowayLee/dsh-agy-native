@@ -5,6 +5,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+/** Bounds the `agy acp --help` capability probe so a hung binary cannot stall host start-up. */
+const HELP_PROBE_TIMEOUT_MS = 4000;
 
 /**
  * Environment variables stripped before spawning `agy` so it never silently
@@ -67,8 +69,8 @@ export function resolveAgyBinary(explicitPath?: string, env: NodeJS.ProcessEnv =
   const exeNames = process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy'];
 
   const wellKnownCandidates: string[] = [
-    ...exeNames.map((n) => path.join(home, '.local', 'bin', n)),
-    ...exeNames.map((n) => path.join(home, '.antigravity', 'bin', n)),
+    ...exeNames.map((exeName) => path.join(home, '.local', 'bin', exeName)),
+    ...exeNames.map((exeName) => path.join(home, '.antigravity', 'bin', exeName)),
   ];
 
   if (process.platform === 'darwin') {
@@ -123,13 +125,9 @@ export function createSanitizedAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env):
  * path invalidates the cached answer instead of serving the previous binary's flags.
  */
 export function agyFileIdentity(agyPath: string): string {
-  try {
-    const real = fs.realpathSync(agyPath);
-    const stat = fs.statSync(real);
-    return `${real}:${stat.ino}:${Math.trunc(stat.mtimeMs)}:${stat.size}`;
-  } catch {
-    return agyPath;
-  }
+  const real = fs.realpathSync(agyPath);
+  const stat = fs.statSync(real);
+  return `${real}:${stat.ino}:${Math.trunc(stat.mtimeMs)}:${stat.size}`;
 }
 
 const acpSessionWorkers = new Map<string, Promise<boolean>>();
@@ -141,13 +139,12 @@ export function supportsProcessPerSession(agyPath: string): Promise<boolean> {
   if (cached) return cached;
   const supported = execFileAsync(agyPath, ['acp', '--help'], {
     env: createSanitizedAgyEnv(),
-    timeout: 4000,
+    timeout: HELP_PROBE_TIMEOUT_MS,
   }).then(
     ({ stdout, stderr }) => /^\s*--process-per-session(?:\s|$)/m.test(stdout + '\n' + stderr),
-    (err: NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null }) => {
-      if (err?.killed || err?.signal) {
-        acpSessionWorkers.delete(key);
-      }
+    () => {
+      // A failed probe (timeout, EMFILE, …) says nothing about this binary: evict it so the next call re-probes.
+      acpSessionWorkers.delete(key);
       return false;
     },
   );
@@ -181,15 +178,4 @@ export function hostExeMismatch(
   if (running === onDisk) return undefined;
   if (!path.basename(running).startsWith(path.basename(onDisk))) return undefined;
   return `host exe ${running} no longer matches on-disk ${onDisk}`;
-}
-
-/**
- * Whether an `session/new` rejection means the host could not fork/exec a worker
- * (stale or missing host binary). Only this -32603 flavour is worth one retry on a
- * fresh host; configuration failures such as `language server failed to start` are not.
- */
-export function isStaleHostSpawnError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | undefined)?.code;
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  return code === -32603 && /fork\/exec|starting worker/i.test(message);
 }

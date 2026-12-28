@@ -22,6 +22,11 @@ export function redactSensitive(text: string): string {
   return text.replace(EMAIL_RE, '<email>').replace(SECRET_RE, '<redacted>');
 }
 
+/** Message of a thrown value, for log lines that would otherwise repeat this ternary at every catch. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** Short, redacted stderr tail for fatal-close diagnostics. */
 export function summarizeStderr(tail: string, maxChars = 400): string {
   return redactSensitive(tail.trim().slice(-maxChars));

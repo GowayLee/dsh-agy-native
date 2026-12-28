@@ -106,11 +106,10 @@ test('models[] is a whitelist and an order table for listModels(); empty exposes
   live.update(RAW_CATALOG);
   assert.equal(changes, 1, 'the first catalog is a change');
   policy = POLICY({ models: [{ id: 'gemini-helium' }, { id: 'gemini-4-carbon' }] });
-  assert.equal(live.refresh(), true);
-  assert.equal(changes, 2);
   assert.deepEqual(ids(live.toLlmModelInfos('agy-acp')), ['gemini-helium', 'gemini-4-carbon']);
-  assert.equal(live.refresh(), false, 'an unchanged catalog is not announced again');
-  assert.equal(changes, 2);
+  assert.equal(changes, 2, 'the edit is announced');
+  live.toLlmModelInfos('agy-acp');
+  assert.equal(changes, 2, 'an unchanged catalog is not announced again');
 
   // Routing re-reads the policy too: a hot default-level edit applies to the next raw-ID decision.
   let routingPolicy = POLICY({ models: [{ id: 'gemini-4-neon', reasoning: 'xhigh' }] });
@@ -120,21 +119,17 @@ test('models[] is a whitelist and an order table for listModels(); empty exposes
   routingPolicy = POLICY({ models: [{ id: 'gemini-4-neon', reasoning: 'low' }] });
   assert.equal(hot.resolveRawModelId('gemini-4-neon'), 'gemini-4-neon-low');
 
-  // Rows need a usable ID; a family listed twice is exposed once at its first position; junk fields are dropped.
+  // A family listed twice is exposed once, at its first position; rows the Config schema rejects never get this far.
   assert.deepEqual(
     resolveAgyAcpConfig({
       models: [
-        { id: ' gemini-4-neon ', contextWindow: 700_000.4, reasoning: 'xhigh' },
+        { id: 'gemini-4-neon', contextWindow: 700_000, reasoning: 'xhigh' },
         { id: 'gemini-4-neon' },
-        { id: '', contextWindow: 1 },
-        { contextWindow: 5 },
-        { id: 'x', contextWindow: -5, reasoning: 'max' },
       ],
     }).models,
-    [{ id: 'gemini-4-neon', contextWindow: 700_000, reasoning: 'xhigh' }, { id: 'x' }],
+    [{ id: 'gemini-4-neon', contextWindow: 700_000, reasoning: 'xhigh' }],
   );
-  assert.deepEqual(resolveAgyAcpConfig({}).models, []);
-  assert.equal(resolveAgyAcpConfig({ reasoning: 'ultra' }).reasoning, undefined);
+  assert.throws(() => resolveAgyAcpConfig({ models: [{ id: 'x', contextWindow: -5, reasoning: 'max' }] }), /expected/);
   assert.equal(resolveAgyAcpConfig({ reasoning: 'low' }).reasoning, 'low');
 });
 

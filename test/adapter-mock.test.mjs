@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AgyAcpAdapter, AgyModelCatalog, AgyWorkerSlot, LoopbackMcpBridge, resolveAgyAcpConfig } from '../dist/core.js';
+import { AgyAcpAdapter, AgyModelCatalog, LoopbackMcpBridge, SessionRuntime, resolveAgyAcpConfig } from '../dist/core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
@@ -853,9 +853,9 @@ test('issue #5: fresh, warm and resumed requests use only advertised IDs', async
 test('issue #5: direct slot rejects unavailable warm switch before sending RPCs', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-slot-'));
   const cfg = resolveAgyAcpConfig({ agyPath: FAKE_AGY_PATH, workingDirectory: dir });
-  const catalog = new AgyModelCatalog(dir);
+  const catalog = new AgyModelCatalog({ cacheDir: dir });
   const mcpBridge = new LoopbackMcpBridge();
-  const slot = new AgyWorkerSlot({ id: 'direct', getConfig: () => cfg, catalog, mcpBridge });
+  const slot = new SessionRuntime({ id: 'direct', getConfig: () => cfg, catalog, mcpBridge });
   t.after(async () => {
     await slot.dispose();
     await mcpBridge.close();
@@ -921,7 +921,7 @@ test('eight interleaved sessions share one ACP child and isolate permissions, MC
 
 test('idle close releases just the idle session while a sibling MCP call waits for DSH', { timeout: 8000 }, async t => {
   const turn = muxFixture(t, 200);
-  const tools = ['run_code', 'member_0'].map(name => ({ name, parameters: { type: 'object' } }));
+  const tools = ['run_code', 'member_0'].map(name => ({ name, description: name, parameters: { type: 'object' } }));
   const start = user('CALL_PTC_MEMBER_0');
   const reply = assistant(await turn('waiting', [start], tools));
   await turn('idle', [user('hello')]);
@@ -1510,15 +1510,15 @@ test('Wave 1: a failed session/resume never patches the original trajectory, say
     const hugeDump = 'OLD_WEB_FETCH_PAYLOAD_中文内容_0123456789\n'.repeat(4_000); // ~180KB each
     const postAbortMessages = [
       { id: 'u-13', role: 'user', content: [{ type: 'text', text: 'Turn 13 old question' }] },
-      { id: 'a-13', role: 'assistant', content: [{ type: 'tool-call', id: 'agy_call_12', name: 'get_left', arguments: '{"q":"13"}' }] },
+      { id: 'a-13', role: 'assistant', source: { provider: 'other', model: 'other' }, content: [{ type: 'tool-call', id: 'agy_call_12', name: 'get_left', arguments: '{"q":"13"}' }] },
       { id: 't-13', role: 'tool', toolCallId: 'agy_call_12', content: [{ type: 'text', text: hugeDump }] },
-      { id: 'a-13f', role: 'assistant', content: [{ type: 'text', text: 'Turn 13 answer' }] },
+      { id: 'a-13f', role: 'assistant', source: { provider: 'other', model: 'other' }, content: [{ type: 'text', text: 'Turn 13 answer' }] },
       { id: 'u-17', role: 'user', content: [{ type: 'text', text: 'Turn 17 question' }] },
-      { id: 'a-17', role: 'assistant', content: [{ type: 'tool-call', id: 'agy_call_26', name: 'get_left', arguments: '{"q":"17"}' }] },
+      { id: 'a-17', role: 'assistant', source: { provider: 'other', model: 'other' }, content: [{ type: 'tool-call', id: 'agy_call_26', name: 'get_left', arguments: '{"q":"17"}' }] },
       { id: 't-17', role: 'tool', toolCallId: 'agy_call_26', content: [{ type: 'text', text: hugeDump }] },
-      { id: 'a-17f', role: 'assistant', content: [{ type: 'text', text: '\n' }] },
+      { id: 'a-17f', role: 'assistant', source: { provider: 'other', model: 'other' }, content: [{ type: 'text', text: '\n' }] },
       { id: 'u-18', role: 'user', content: [{ type: 'text', text: 'Turn 18 why empty reply' }] },
-      { id: 'a-18', role: 'assistant', content: [{ type: 'tool-call', id: 'agy_call_32', name: 'get_left', arguments: '{"q":"18"}' }] },
+      { id: 'a-18', role: 'assistant', source: { provider: 'other', model: 'other' }, content: [{ type: 'tool-call', id: 'agy_call_32', name: 'get_left', arguments: '{"q":"18"}' }] },
       { id: 't-18', role: 'tool', toolCallId: 'agy_call_32', content: [{ type: 'text', text: 'TURN_18_READ_RESULT' }] },
       { id: 'u-19', role: 'user', content: [{ type: 'text', text: 'INSPECT_DB_TRAJECTORY 你在自己修么？继续对话' }] },
     ];

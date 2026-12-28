@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -192,6 +193,27 @@ rl.on('line', async (line) => {
   if (msg.method === 'session/prompt' && fs.existsSync('garbage-frame')) {
     fs.unlinkSync('garbage-frame');
     process.stdout.write('this is not an ACP frame\n');
+    return;
+  }
+  // A `crash-after-frame` flag kills the host on the next prompt while a detached grandchild that
+  // inherited its stdout pipe holds the JSON-RPC error frame back until `release-crash-frame`
+  // appears, i.e. until after the adapter has seen this host's 'exit'.
+  if (msg.method === 'session/prompt' && fs.existsSync('crash-after-frame')) {
+    fs.unlinkSync('crash-after-frame');
+    const frame = JSON.stringify({
+      jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'CRASH_AFTER_FRAME_MARKER: worker died mid-turn' },
+    }) + '\n';
+    spawn(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs';
+      const deadline = Date.now() + 10000;
+      const timer = setInterval(() => {
+        const released = fs.existsSync('release-crash-frame');
+        if (!released && Date.now() < deadline) return;
+        clearInterval(timer);
+        if (released) process.stdout.write(${JSON.stringify(frame)});
+      }, 10);
+    `], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
+    process.exit(1);
     return;
   }
   if (msg.method === 'session/new') {

@@ -1,15 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveDefaultAgyStateDir } from './agy-paths.js';
-import type { AgyLogger } from './logging.js';
+import { errorMessage, type AgyLogger } from './logging.js';
 
 const DAY_MS = 86_400_000;
 /** Above this size the FTS-backed summaries index is dropped and rebuilt by `agy` on next start. */
 export const SUMMARIES_DB_MAX_BYTES = 2 * 1024 * 1024;
 /** Age-based sweeps run at most this often, however often hosts start. */
 const MIN_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
-/** SQLite side files `agy` may leave next to a trajectory database. */
-const DB_SIDE_FILES = ['', '-wal', '-shm', '-journal'] as const;
+/** A SQLite database file and the side files `agy` may leave next to it. */
+const DB_FILE_SUFFIXES = ['', '-wal', '-shm', '-journal'] as const;
 
 export interface GcSummary {
   /** Files and directories removed. */
@@ -37,6 +37,16 @@ function mtimeOf(file: string): number | undefined {
     return fs.statSync(file).mtimeMs;
   } catch {
     return undefined;
+  }
+}
+
+/** ENOENT (the path is already gone) yields `undefined`; any other failure throws so `#run` reports it. */
+async function allowEnoent<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    throw error;
   }
 }
 
@@ -81,16 +91,19 @@ export class AgyStorageGc {
     if (sessionIds.length === 0 || !this.#guard()) return nothingRemoved();
     return this.#run(async () => {
       const total = nothingRemoved();
+      let removedSessions = 0;
       for (const sessionId of sessionIds) {
-        for (const suffix of DB_SIDE_FILES) {
+        const removedBefore = total.removed;
+        for (const suffix of DB_FILE_SUFFIXES) {
           addSummary(total, await this.#remove(this.#path('conversations', `${sessionId}.db${suffix}`)));
         }
         addSummary(total, await this.#remove(this.#path('brain', sessionId)));
         addSummary(total, await this.#removeMatching(this.#path('annotations'), (name) => name.startsWith(`${sessionId}.`)));
+        if (total.removed > removedBefore) removedSessions++;
       }
-      if (total.removed > 0) {
-        this.#sessionsDeletedSinceSummariesCheck += sessionIds.length;
-        this.#logger.info(`storage gc: removed files of ${sessionIds.length} closed session(s) (${formatBytes(total.bytes)})`);
+      if (removedSessions > 0) {
+        this.#sessionsDeletedSinceSummariesCheck += removedSessions;
+        this.#logger.info(`storage gc: removed files of ${removedSessions} closed session(s) (${formatBytes(total.bytes)})`);
       }
       this.#onSessionsRemoved?.(sessionIds);
       return total;
@@ -142,7 +155,7 @@ export class AgyStorageGc {
         .filter(([sessionId, mtimeMs]) => !activeSessionIds.has(sessionId) && mtimeMs < cutoff)
         .map(([sessionId]) => sessionId);
       for (const sessionId of expiredSessionIds) {
-        for (const suffix of DB_SIDE_FILES) {
+        for (const suffix of DB_FILE_SUFFIXES) {
           addSummary(total, await this.#remove(path.join(conversations, `${sessionId}.db${suffix}`)));
         }
         addSummary(total, await this.#remove(path.join(brain, sessionId)));
@@ -185,13 +198,15 @@ export class AgyStorageGc {
       const isBloated = size > SUMMARIES_DB_MAX_BYTES;
       if (this.#sessionsDeletedSinceSummariesCheck === 0 && !isBloated) return nothingRemoved();
       const total = nothingRemoved();
-      for (const suffix of DB_SIDE_FILES) {
+      for (const suffix of DB_FILE_SUFFIXES) {
         addSummary(total, await this.#remove(`${dbPath}${suffix}`));
       }
       this.#sessionsDeletedSinceSummariesCheck = 0;
-      this.#logger.info(
-        `storage gc: removed conversation_summaries.db (${isBloated ? `${formatBytes(size)} exceeds ${formatBytes(SUMMARIES_DB_MAX_BYTES)}` : 'stale after session cleanup'})`,
-      );
+      if (total.removed > 0) {
+        this.#logger.info(
+          `storage gc: removed conversation_summaries.db (${isBloated ? `${formatBytes(size)} exceeds ${formatBytes(SUMMARIES_DB_MAX_BYTES)}` : 'stale after session cleanup'})`,
+        );
+      }
       return total;
     });
   }
@@ -216,23 +231,18 @@ export class AgyStorageGc {
     try {
       return await cleanup();
     } catch (error) {
-      this.#logger.warn(`storage gc: cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.#logger.warn(`storage gc: cleanup failed: ${errorMessage(error)}`);
       return nothingRemoved();
     }
   }
 
   async #readdir(dir: string): Promise<string[]> {
-    try {
-      return await fs.promises.readdir(dir);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
-      throw error;
-    }
+    return (await allowEnoent(() => fs.promises.readdir(dir))) ?? [];
   }
 
   /** Bytes a file or directory tree occupies; undefined when the path does not exist. */
   async #sizeOf(target: string): Promise<number | undefined> {
-    const stat = await fs.promises.lstat(target).catch(() => undefined);
+    const stat = await allowEnoent(() => fs.promises.lstat(target));
     if (!stat) return undefined;
     if (!stat.isDirectory()) return stat.size;
     const entries = await this.#readdir(target);
@@ -240,9 +250,9 @@ export class AgyStorageGc {
     return sizes.reduce<number>((sum, size) => sum + (size ?? 0), 0);
   }
 
-  /** Newest modification time in a directory tree (the directory itself included); 0 when nothing could be stat'ed. */
+  /** Newest modification time in a directory tree (the directory itself included); 0 when the path does not exist. */
   async #newestMtime(target: string): Promise<number> {
-    const stat = await fs.promises.stat(target).catch(() => undefined);
+    const stat = await allowEnoent(() => fs.promises.stat(target));
     if (!stat) return 0;
     if (!stat.isDirectory()) return stat.mtimeMs;
     const newest = await Promise.all(
@@ -258,7 +268,7 @@ export class AgyStorageGc {
     try {
       await fs.promises.rm(target, { recursive: true, force: true });
     } catch (error) {
-      this.#logger.warn(`storage gc: could not remove ${target}: ${error instanceof Error ? error.message : String(error)}`);
+      this.#logger.warn(`storage gc: could not remove ${target}: ${errorMessage(error)}`);
       return nothingRemoved();
     }
     return { removed: 1, bytes };

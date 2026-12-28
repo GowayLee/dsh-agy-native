@@ -33,9 +33,9 @@ const MIN_CONTENT_BESIDE_FOOTER_BYTES = 32;
  * content), with a short marker for tiny budgets, so truncation stays visible at any size.
  */
 export function truncateToolOutputUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return text;
+  // Almost every result fits: measure before paying for the encoding.
+  if (maxBytes <= 0 || Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   const buf = Buffer.from(text, 'utf8');
-  if (buf.byteLength <= maxBytes) return text;
 
   const footer = `\n\n[Output truncated at ${maxBytes} bytes by dsh-agy-native; refine your query or read with offset/limit.]`;
   const footerBytes = Buffer.byteLength(footer, 'utf8');
@@ -49,22 +49,28 @@ export function truncateToolOutputUtf8(text: string, maxBytes: number): string {
   return buf.subarray(0, utf8HeadEnd(buf, maxBytes - Buffer.byteLength(marker, 'utf8'))).toString('utf8') + marker;
 }
 
+/** MCP tool identifiers are `[a-zA-Z0-9_-]`, at most 64 characters. */
+const MAX_MCP_TOOL_NAME_LENGTH = 64;
+/** Longest sanitized base, leaving room for `_` + the collision suffix and a possible `_N` tail. */
+const MAX_SANITIZED_TOOL_NAME_LENGTH = 54;
+const COLLISION_SUFFIX_LENGTH = 6;
+
 /** Encode arbitrary DSH tool names into safe MCP tool identifiers (`[a-zA-Z0-9_-]`). */
 export function encodeMcpToolName(name: string, usedNames: Set<string>): string {
   const clean = /^[a-zA-Z0-9_-]{1,64}$/.test(name)
     ? name
-    : name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 54);
+    : name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_SANITIZED_TOOL_NAME_LENGTH);
   const base = clean || 'tool';
   if (!usedNames.has(base)) {
     usedNames.add(base);
     return base;
   }
-  const suffix = crypto.createHash('sha1').update(name).digest('hex').slice(0, 6);
-  const stem = `${base.slice(0, 56)}_${suffix}`;
+  const suffix = crypto.createHash('sha1').update(name).digest('hex').slice(0, COLLISION_SUFFIX_LENGTH);
+  const stem = `${base.slice(0, MAX_MCP_TOOL_NAME_LENGTH - COLLISION_SUFFIX_LENGTH - 2)}_${suffix}`;
   let candidate = stem;
-  for (let n = 2; usedNames.has(candidate); n++) {
-    const tail = `_${n}`;
-    candidate = stem.slice(0, 64 - tail.length) + tail;
+  for (let attempt = 2; usedNames.has(candidate); attempt++) {
+    const tail = `_${attempt}`;
+    candidate = stem.slice(0, MAX_MCP_TOOL_NAME_LENGTH - tail.length) + tail;
   }
   usedNames.add(candidate);
   return candidate;
@@ -72,15 +78,15 @@ export function encodeMcpToolName(name: string, usedNames: Set<string>): string 
 
 /** Compute a deterministic fingerprint over active tool schemas so we detect schema changes. */
 export function computeToolsFingerprint(tools: readonly ToolSchema[] | undefined): string {
-  const active = tools?.filter((t) => !t.deferLoading);
+  const active = tools?.filter((tool) => !tool.deferLoading);
   if (!active || active.length === 0) return 'none';
   const hash = crypto.createHash('sha256');
   for (const tool of active) {
     hash.update(tool.name);
     hash.update('\0');
-    hash.update(tool.description ?? '');
+    hash.update(tool.description);
     hash.update('\0');
-    hash.update(JSON.stringify(tool.parameters ?? {}));
+    hash.update(JSON.stringify(tool.parameters));
     hash.update('\n');
   }
   return hash.digest('hex').slice(0, 24);
@@ -212,20 +218,10 @@ export class McpSessionEndpoint {
   isAllowedPermissionRequest(toolName?: string, rawInput?: Record<string, unknown>): boolean {
     const prefix = `mcp_${MCP_SERVER_NAME}_`;
     if (toolName?.startsWith(prefix)) return this.#mcpToDsh.has(toolName.slice(prefix.length));
-    // Only the ACP MCP dispatcher takes server/tool routing fields as input.
+    // agy's Go MCP dispatcher exports its routing fields in PascalCase.
     if (toolName !== 'call_mcp_tool') return false;
-    const serverName =
-      (rawInput?.ServerName as string | undefined) ??
-      (rawInput?.serverName as string | undefined) ??
-      (rawInput?.server_name as string | undefined);
-    const innerTool =
-      (rawInput?.ToolName as string | undefined) ??
-      (rawInput?.toolName as string | undefined) ??
-      (rawInput?.tool_name as string | undefined);
-    if (serverName === MCP_SERVER_NAME && innerTool && this.#mcpToDsh.has(innerTool)) {
-      return true;
-    }
-    return false;
+    const { ServerName: serverName, ToolName: innerTool } = rawInput ?? {};
+    return serverName === MCP_SERVER_NAME && typeof innerTool === 'string' && this.#mcpToDsh.has(innerTool);
   }
 
   /** Observe staged calls: fires (coalesced by `batchWindowMs`) while any are waiting. */
@@ -241,8 +237,8 @@ export class McpSessionEndpoint {
   }
 
   /** Called when `agy` drops the HTTP connection of a call DSH already owns; the result can no longer be delivered. */
-  set onClaimedCallLost(handler: ((call: PendingMcpToolCall, reason: string) => void) | undefined) {
-    this.#onClaimedCallLost = handler;
+  set onClaimedCallLost(listener: ((call: PendingMcpToolCall, reason: string) => void) | undefined) {
+    this.#onClaimedCallLost = listener;
   }
 
   /**
@@ -266,9 +262,7 @@ export class McpSessionEndpoint {
     if (!pending) return 'not-claimed';
     this.#claimedById.delete(toolCallId);
     const rawItems: readonly McpToolResultContentItem[] =
-      result.content && result.content.length > 0
-        ? result.content
-        : [{ type: 'text', text: result.text ?? '' }];
+      result.content.length > 0 ? result.content : [{ type: 'text', text: '' }];
     const content: McpToolResultContentItem[] = rawItems.map((item) =>
       item.type === 'text'
         ? { type: 'text', text: truncateToolOutputUtf8(item.text, this.#maxToolOutputBytes) }
@@ -342,8 +336,8 @@ export class McpSessionEndpoint {
     if (msg.method === 'tools/list') {
       const tools = [...this.#mcpToDsh.entries()].map(([mcpName, schema]) => ({
         name: mcpName,
-        description: schema.description ?? '',
-        inputSchema: schema.parameters ?? { type: 'object', properties: {} },
+        description: schema.description,
+        inputSchema: schema.parameters,
       }));
       sendResult({ tools });
       return;
@@ -370,15 +364,10 @@ export class McpSessionEndpoint {
         toolName: schema.name,
         argumentsJson,
         receivedAt: Date.now(),
-        resolve: ({ content, text, isError }) => {
+        resolve: ({ content, isError }) => {
           if (settled) return;
           settled = true;
-          const items: readonly McpToolResultContentItem[] =
-            content && content.length > 0 ? content : [{ type: 'text', text: text ?? '' }];
-          sendResult({
-            content: items,
-            ...(isError ? { isError: true } : {}),
-          });
+          sendResult({ content, ...(isError ? { isError: true } : {}) });
         },
         cancel: (reason = 'Tool execution cancelled') => {
           if (settled) return;
@@ -510,11 +499,6 @@ export class LoopbackMcpBridge {
       return;
     }
 
-    if (req.method === 'GET') {
-      res.writeHead(405, { allow: 'POST, DELETE' }).end();
-      return;
-    }
-
     if (req.method !== 'POST') {
       res.writeHead(405, { allow: 'POST, DELETE' }).end();
       return;
@@ -543,13 +527,8 @@ export class LoopbackMcpBridge {
         const body = Buffer.concat(chunks).toString('utf8');
         const parsed = JSON.parse(body) as JsonRpcRequest | JsonRpcRequest[];
         if (Array.isArray(parsed)) {
-          // Handle JSON-RPC batch (rare, usually notifications + single request)
-          const firstWithId = parsed.find((item) => item.id !== undefined && item.id !== null);
-          if (!firstWithId) {
-            res.writeHead(202).end();
-            return;
-          }
-          endpoint.handleRpc(firstWithId, res);
+          // agy's Go SDK never batches; answering one request of a batch would leave the rest hanging.
+          res.writeHead(400).end();
           return;
         }
         endpoint.handleRpc(parsed, res);

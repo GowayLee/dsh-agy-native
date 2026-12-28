@@ -14,6 +14,7 @@ import {
   formatHarnessGuidelines,
   isAmbientContextMessage,
   MAX_USER_INPUT_STEP_BYTES,
+  systemMessageText,
   truncateUtf8Middle,
 } from './session-sync.js';
 
@@ -57,29 +58,21 @@ export type ConvertedAgyStep =
       calls: ConvertedAgyToolCall[];
     };
 
-function systemBlocksText(msg: RequestMessage): string {
-  return msg.content
-    .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-    .map((b) => b.text)
-    .join('\n')
-    .trim();
-}
-
 function normalizeToolCallArguments(rawArgs: string, fallbackSummary: string): {
   argumentsJson: string;
   toolSummary: string;
 } {
-  let obj: Record<string, unknown> | undefined;
+  let parsedArgs: Record<string, unknown> | undefined;
   try {
     const parsed: unknown = JSON.parse(rawArgs);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      obj = { ...(parsed as Record<string, unknown>) };
+      parsedArgs = { ...(parsed as Record<string, unknown>) };
     }
   } catch {
-    obj = undefined;
+    parsedArgs = undefined;
   }
 
-  if (!obj) {
+  if (!parsedArgs) {
     const wrapped = {
       ...(rawArgs ? { raw: rawArgs } : {}),
       toolSummary: fallbackSummary,
@@ -90,22 +83,19 @@ function normalizeToolCallArguments(rawArgs: string, fallbackSummary: string): {
     };
   }
 
-  const summary =
-    typeof obj.toolSummary === 'string' && obj.toolSummary.trim()
-      ? obj.toolSummary.trim()
-      : fallbackSummary;
-  if (typeof obj.toolSummary !== 'string' || !obj.toolSummary.trim()) {
-    obj.toolSummary = summary;
-  }
+  // agy's tool schema makes the model write `toolSummary` into the args; the bridge strips it before
+  // DSH records the call, so hydration puts it back for the model to see the arguments it produced.
+  const ownSummary = typeof parsedArgs.toolSummary === 'string' ? parsedArgs.toolSummary.trim() : '';
+  if (!ownSummary) parsedArgs.toolSummary = fallbackSummary;
   return {
-    argumentsJson: JSON.stringify(obj),
-    toolSummary: summary,
+    argumentsJson: JSON.stringify(parsedArgs),
+    toolSummary: ownSummary || fallbackSummary,
   };
 }
 
 function visibleAssistantBlocksText(blocks: readonly ContentBlock[]): string {
   const nonReasoningAndNonTool = blocks.filter(
-    (b) => b.type !== 'reasoning' && b.type !== 'tool-call',
+    (block) => block.type !== 'reasoning' && block.type !== 'tool-call',
   );
   return blocksToPlainText(nonReasoningAndNonTool).trim();
 }
@@ -149,7 +139,7 @@ export function convertDshMessagesToAgySteps(opts: {
   historyMessages: readonly RequestMessage[];
   explicitSystem?: string;
   tools?: readonly ToolSchema[];
-  bridgeToolNames?: readonly string[] | boolean;
+  bridgeToolNames?: readonly string[];
 }): ConvertedAgyStep[] {
   const { historyMessages } = opts;
   if (historyMessages.length === 0) return [];
@@ -173,10 +163,7 @@ export function convertDshMessagesToAgySteps(opts: {
   const toolResultByCallId = new Map<string, ToolResultMessage>();
   for (const msg of historyMessages) {
     if (msg.role === 'tool') {
-      const tr = msg as ToolResultMessage;
-      if (tr.toolCallId) {
-        toolResultByCallId.set(tr.toolCallId, tr);
-      }
+      toolResultByCallId.set(msg.toolCallId, msg);
     }
   }
 
@@ -187,7 +174,7 @@ export function convertDshMessagesToAgySteps(opts: {
     firstNonSystemIdx < historyMessages.length &&
     historyMessages[firstNonSystemIdx]!.role === 'system'
   ) {
-    initialInHistorySystem = systemBlocksText(historyMessages[firstNonSystemIdx]!);
+    initialInHistorySystem = systemMessageText(historyMessages[firstNonSystemIdx]!);
     firstNonSystemIdx++;
   }
 
@@ -198,7 +185,7 @@ export function convertDshMessagesToAgySteps(opts: {
 
   const initialGuidelines = formatHarnessGuidelines(
     initialCombinedSystem,
-    opts.bridgeToolNames ?? Boolean(opts.tools && opts.tools.some((t) => !t.deferLoading)),
+    opts.bridgeToolNames,
   );
   let guidelinesInjected = false;
 
@@ -209,6 +196,16 @@ export function convertDshMessagesToAgySteps(opts: {
   let pendingGuidelinesUpdates: string[] = [];
   let pendingAmbientBlocks: string[] = [];
   let pendingPrimaryUsers: string[] = [];
+
+  // Gemini turn alternation: a tool batch must be followed by a model turn before the next user input.
+  const closeToolBatchTail = (): void => {
+    if (steps.length > 0 && steps[steps.length - 1]!.kind === 'planner-tool-batch') {
+      steps.push({
+        kind: 'planner-text',
+        text: '[Previous turn ended after tool execution without a final text reply.]',
+      });
+    }
+  };
 
   const flushUserStep = (forcePlaceholder = false): void => {
     const sections: string[] = [];
@@ -229,7 +226,7 @@ export function convertDshMessagesToAgySteps(opts: {
       sections.push(pendingPrimaryUsers[0]!);
     } else if (pendingPrimaryUsers.length > 1) {
       sections.push(
-        pendingPrimaryUsers.map((u) => `<user_message>\n${u}\n</user_message>`).join('\n'),
+        pendingPrimaryUsers.map((userText) => `<user_message>\n${userText}\n</user_message>`).join('\n'),
       );
     }
 
@@ -254,19 +251,11 @@ export function convertDshMessagesToAgySteps(opts: {
       sections.push('Continue.');
     }
 
-    // Maintain valid Gemini turn alternation when a prior turn ended right after a tool batch
-    // (e.g. an aborted mid-tool turn or an empty-text turn whose assistant message was skipped).
-    if (steps.length > 0 && steps[steps.length - 1]!.kind === 'planner-tool-batch') {
-      steps.push({
-        kind: 'planner-text',
-        text: '[Previous turn ended after tool execution without a final text reply.]',
-      });
-    }
+    closeToolBatchTail();
 
     let joined = sections.join('\n\n');
     if (Buffer.byteLength(joined, 'utf8') > MAX_USER_INPUT_STEP_BYTES) {
-      // Preserve guidelines prefix and primary user input when a single historical USER_INPUT
-      // step would otherwise exceed agy's 192KB single-step ceiling.
+      // agy silently cuts a USER_INPUT step at 192KB: keep head and tail, drop the middle instead.
       joined = truncateUtf8Middle(joined, MAX_USER_INPUT_STEP_BYTES);
     }
 
@@ -277,7 +266,7 @@ export function convertDshMessagesToAgySteps(opts: {
     const msg = historyMessages[i]!;
 
     if (msg.role === 'system') {
-      const nextCleaned = cleanSystemPromptText(systemBlocksText(msg));
+      const nextCleaned = cleanSystemPromptText(systemMessageText(msg));
       if (nextCleaned !== effectiveCleanedSystem) {
         effectiveCleanedSystem = nextCleaned;
         if (nextCleaned) pendingGuidelinesUpdates.push(nextCleaned);
@@ -303,17 +292,16 @@ export function convertDshMessagesToAgySteps(opts: {
     }
 
     if (msg.role === 'tool') {
-      const tr = msg as ToolResultMessage;
-      if (pairedToolCallIds.has(tr.toolCallId)) {
+      if (pairedToolCallIds.has(msg.toolCallId)) {
         // Already emitted in exact batch order right after its owning planner-tool-batch step
         continue;
       }
       // Stray tool result without a preceding assistant tool-call (e.g. partial history slice):
       // fold as context note rather than emitting an unmatched Gemini functionResponse.
-      const strayText = blocksToPlainText(tr.content).trim();
+      const strayText = blocksToPlainText(msg.content).trim();
       if (strayText) {
         pendingDevBlocks.push(
-          `[Historical tool output (${tr.toolCallId}${tr.isError ? ', error' : ''})]\n${strayText}`,
+          `[Historical tool output (${msg.toolCallId}${msg.isError ? ', error' : ''})]\n${strayText}`,
         );
       }
       continue;
@@ -371,16 +359,8 @@ export function convertDshMessagesToAgySteps(opts: {
 
   // Flush any trailing buffered user/developer notes in historyMessages
   flushUserStep(false);
-
-  // If history ends directly on a tool batch (e.g. Turn 18 aborted after tool_result before
-  // producing a final reply), close the model turn so the upcoming tail USER_INPUT never follows
-  // a raw functionResponse turn without an intervening model turn.
-  if (steps.length > 0 && steps[steps.length - 1]!.kind === 'planner-tool-batch') {
-    steps.push({
-      kind: 'planner-text',
-      text: '[Previous turn ended after tool execution before a final reply.]',
-    });
-  }
+  // The live tail USER_INPUT follows next, so a history ending on a tool batch needs closing too.
+  closeToolBatchTail();
 
   return steps;
 }
@@ -460,251 +440,169 @@ export function hydrateAgyConversationDb(opts: {
     );
 
     // The emptiness check sits inside the write transaction so nothing can add rows between
-    // the check and the inserts.
+    // the check and the inserts; a failure before COMMIT is rolled back by `close()` in the `finally`.
     db.exec('BEGIN IMMEDIATE');
-    try {
-      const existingSteps = (db.prepare('SELECT COUNT(*) AS count FROM steps').get() as { count: number })
-        .count;
-      if (existingSteps > 0) {
-        throw new Error(
-          `refusing to hydrate agy session ${opts.sessionId}: database already holds ${existingSteps} steps`,
-        );
+    const existingSteps = (db.prepare('SELECT COUNT(*) AS count FROM steps').get() as { count: number })
+      .count;
+    if (existingSteps > 0) {
+      throw new Error(
+        `refusing to hydrate agy session ${opts.sessionId}: database already holds ${existingSteps} steps`,
+      );
+    }
+    const metaRow = db
+      .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
+      .get() as { trajectory_id?: string } | undefined;
+    const trajectoryId = metaRow?.trajectory_id || crypto.randomUUID();
+    let rowIdx = 0;
+    let executionId = crypto.randomUUID();
+
+    for (const step of opts.steps) {
+      const epochSeconds = baseEpoch + rowIdx;
+
+      if (step.kind === 'user-input') {
+        executionId = crypto.randomUUID();
+        const meta = encodeStepMetadata({
+          trajectoryId,
+          sessionId: opts.sessionId,
+          stepIndex: rowIdx,
+          source: AGY_SOURCE_USER,
+          executionId,
+          epochSeconds,
+        });
+        const userBody = Buffer.concat([
+          pbBytes(2, step.text),
+          pbBytes(3, pbBytes(1, step.text)),
+        ]);
+        const payload = Buffer.concat([
+          pbVarint(1, AGY_STEP_TYPE_USER_INPUT),
+          pbVarint(4, AGY_STEP_STATUS_DONE),
+          pbBytes(5, meta),
+          pbBytes(19, userBody),
+        ]);
+        insertStmt.run(rowIdx++, AGY_STEP_TYPE_USER_INPUT, AGY_STEP_STATUS_DONE, meta, payload);
+        continue;
       }
-      const metaRow = db
-        .prepare('SELECT trajectory_id FROM trajectory_meta LIMIT 1')
-        .get() as { trajectory_id?: string } | undefined;
-      const trajectoryId = metaRow?.trajectory_id || crypto.randomUUID();
-      let rowIdx = 0;
-      let executionId = crypto.randomUUID();
 
-      for (const step of opts.steps) {
-        const epochSeconds = baseEpoch + rowIdx;
+      if (step.kind === 'planner-text') {
+        const meta = encodeStepMetadata({
+          trajectoryId,
+          sessionId: opts.sessionId,
+          stepIndex: rowIdx,
+          source: AGY_SOURCE_MODEL,
+          executionId,
+          epochSeconds,
+        });
+        const botId = `bot-${crypto.randomUUID()}`;
+        const plannerBody = Buffer.concat([
+          pbBytes(1, step.text),
+          pbBytes(6, botId),
+          pbBytes(8, step.text),
+          pbVarint(12, 2),
+          pbBytes(14, sigMsg),
+        ]);
+        const payload = Buffer.concat([
+          pbVarint(1, AGY_STEP_TYPE_PLANNER_RESPONSE),
+          pbVarint(4, AGY_STEP_STATUS_DONE),
+          pbBytes(5, meta),
+          pbBytes(20, plannerBody),
+        ]);
+        insertStmt.run(
+          rowIdx++,
+          AGY_STEP_TYPE_PLANNER_RESPONSE,
+          AGY_STEP_STATUS_DONE,
+          meta,
+          payload,
+        );
+        continue;
+      }
 
-        if (step.kind === 'user-input') {
-          executionId = crypto.randomUUID();
-          const meta = encodeStepMetadata({
-            trajectoryId,
-            sessionId: opts.sessionId,
-            stepIndex: rowIdx,
-            source: AGY_SOURCE_USER,
-            executionId,
-            epochSeconds,
-          });
-          const userBody = Buffer.concat([
-            pbBytes(2, step.text),
-            pbBytes(3, pbBytes(1, step.text)),
-          ]);
-          const payload = Buffer.concat([
-            pbVarint(1, AGY_STEP_TYPE_USER_INPUT),
-            pbVarint(4, AGY_STEP_STATUS_DONE),
-            pbBytes(5, meta),
-            pbBytes(19, userBody),
-          ]);
-          insertStmt.run(rowIdx++, AGY_STEP_TYPE_USER_INPUT, AGY_STEP_STATUS_DONE, meta, payload);
-          continue;
-        }
+      if (step.kind === 'planner-tool-batch') {
+        const encodedCalls = step.calls.map((call, callPos) =>
+          Buffer.concat([
+            pbBytes(1, call.callId),
+            pbBytes(2, call.qualifiedAcpName),
+            pbBytes(3, call.argumentsJson),
+            // Gemini attaches thoughtSignature to the first parallel functionCall in a turn
+            ...(callPos === 0 ? [pbBytes(7, sigMsg)] : []),
+          ]),
+        );
 
-        if (step.kind === 'planner-text') {
-          const meta = encodeStepMetadata({
+        const plannerMeta = encodeStepMetadata({
+          trajectoryId,
+          sessionId: opts.sessionId,
+          stepIndex: rowIdx,
+          source: AGY_SOURCE_MODEL,
+          executionId,
+          epochSeconds,
+        });
+        const botId = `bot-${crypto.randomUUID()}`;
+        const plannerBody = Buffer.concat([
+          pbBytes(6, botId),
+          ...encodedCalls.map((tcBuf) => pbBytes(7, tcBuf)),
+          pbVarint(12, 2),
+        ]);
+        const plannerPayload = Buffer.concat([
+          pbVarint(1, AGY_STEP_TYPE_PLANNER_RESPONSE),
+          pbVarint(4, AGY_STEP_STATUS_DONE),
+          pbBytes(5, plannerMeta),
+          pbBytes(20, plannerBody),
+        ]);
+        insertStmt.run(
+          rowIdx++,
+          AGY_STEP_TYPE_PLANNER_RESPONSE,
+          AGY_STEP_STATUS_DONE,
+          plannerMeta,
+          plannerPayload,
+        );
+
+        for (let cIdx = 0; cIdx < step.calls.length; cIdx++) {
+          const call = step.calls[cIdx]!;
+          const tcBuf = encodedCalls[cIdx]!;
+          const toolMeta = encodeStepMetadata({
             trajectoryId,
             sessionId: opts.sessionId,
             stepIndex: rowIdx,
             source: AGY_SOURCE_MODEL,
             executionId,
-            epochSeconds,
+            epochSeconds: baseEpoch + rowIdx,
+            toolCallMsg: tcBuf,
           });
-          const botId = `bot-${crypto.randomUUID()}`;
-          const plannerBody = Buffer.concat([
-            pbBytes(1, step.text),
-            pbBytes(6, botId),
-            pbBytes(8, step.text),
-            pbVarint(12, 2),
-            pbBytes(14, sigMsg),
-          ]);
-          const payload = Buffer.concat([
-            pbVarint(1, AGY_STEP_TYPE_PLANNER_RESPONSE),
-            pbVarint(4, AGY_STEP_STATUS_DONE),
-            pbBytes(5, meta),
-            pbBytes(20, plannerBody),
-          ]);
-          insertStmt.run(
-            rowIdx++,
-            AGY_STEP_TYPE_PLANNER_RESPONSE,
-            AGY_STEP_STATUS_DONE,
-            meta,
-            payload,
-          );
-          continue;
-        }
-
-        if (step.kind === 'planner-tool-batch') {
-          const encodedCalls = step.calls.map((call, callPos) =>
+          const mcpIdent = `${MCP_SERVER_NAME}/${call.mcpToolName}`;
+          const mcpIdMsg = Buffer.concat([pbBytes(1, 'mcp'), pbBytes(2, mcpIdent)]);
+          const field133 = pbBytes(
+            2,
             Buffer.concat([
-              pbBytes(1, call.callId),
-              pbBytes(2, call.qualifiedAcpName),
-              pbBytes(3, call.argumentsJson),
-              // Gemini attaches thoughtSignature to the first parallel functionCall in a turn
-              ...(callPos === 0 ? [pbBytes(7, sigMsg)] : []),
+              pbBytes(1, mcpIdMsg),
+              pbVarint(2, 1),
+              pbBytes(5, 'mcp'),
+              pbBytes(6, mcpIdent),
             ]),
           );
-
-          const plannerMeta = encodeStepMetadata({
-            trajectoryId,
-            sessionId: opts.sessionId,
-            stepIndex: rowIdx,
-            source: AGY_SOURCE_MODEL,
-            executionId,
-            epochSeconds,
-          });
-          const botId = `bot-${crypto.randomUUID()}`;
-          const plannerBody = Buffer.concat([
-            pbBytes(6, botId),
-            ...encodedCalls.map((tcBuf) => pbBytes(7, tcBuf)),
-            pbVarint(12, 2),
+          const field140 = Buffer.concat([
+            pbBytes(1, Buffer.concat([pbBytes(1, 'toolSummary'), pbBytes(2, call.toolSummary)])),
+            pbBytes(2, pbBytes(1, call.outputText)),
           ]);
-          const plannerPayload = Buffer.concat([
-            pbVarint(1, AGY_STEP_TYPE_PLANNER_RESPONSE),
+          const toolPayload = Buffer.concat([
+            pbVarint(1, AGY_STEP_TYPE_MCP_TOOL),
             pbVarint(4, AGY_STEP_STATUS_DONE),
-            pbBytes(5, plannerMeta),
-            pbBytes(20, plannerBody),
+            pbBytes(5, toolMeta),
+            pbBytes(133, field133),
+            pbBytes(140, field140),
           ]);
           insertStmt.run(
             rowIdx++,
-            AGY_STEP_TYPE_PLANNER_RESPONSE,
+            AGY_STEP_TYPE_MCP_TOOL,
             AGY_STEP_STATUS_DONE,
-            plannerMeta,
-            plannerPayload,
+            toolMeta,
+            toolPayload,
           );
-
-          for (let cIdx = 0; cIdx < step.calls.length; cIdx++) {
-            const call = step.calls[cIdx]!;
-            const tcBuf = encodedCalls[cIdx]!;
-            const toolMeta = encodeStepMetadata({
-              trajectoryId,
-              sessionId: opts.sessionId,
-              stepIndex: rowIdx,
-              source: AGY_SOURCE_MODEL,
-              executionId,
-              epochSeconds: baseEpoch + rowIdx,
-              toolCallMsg: tcBuf,
-            });
-            const mcpIdent = `${MCP_SERVER_NAME}/${call.mcpToolName}`;
-            const mcpIdMsg = Buffer.concat([pbBytes(1, 'mcp'), pbBytes(2, mcpIdent)]);
-            const field133 = pbBytes(
-              2,
-              Buffer.concat([
-                pbBytes(1, mcpIdMsg),
-                pbVarint(2, 1),
-                pbBytes(5, 'mcp'),
-                pbBytes(6, mcpIdent),
-              ]),
-            );
-            const field140 = Buffer.concat([
-              pbBytes(1, Buffer.concat([pbBytes(1, 'toolSummary'), pbBytes(2, call.toolSummary)])),
-              pbBytes(2, pbBytes(1, call.outputText)),
-            ]);
-            const toolPayload = Buffer.concat([
-              pbVarint(1, AGY_STEP_TYPE_MCP_TOOL),
-              pbVarint(4, AGY_STEP_STATUS_DONE),
-              pbBytes(5, toolMeta),
-              pbBytes(133, field133),
-              pbBytes(140, field140),
-            ]);
-            insertStmt.run(
-              rowIdx++,
-              AGY_STEP_TYPE_MCP_TOOL,
-              AGY_STEP_STATUS_DONE,
-              toolMeta,
-              toolPayload,
-            );
-          }
         }
       }
-
-      db.exec('COMMIT');
-      return { insertedRows: rowIdx };
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // Ignore rollback failure
-      }
-      throw err;
     }
+
+    db.exec('COMMIT');
+    return { insertedRows: rowIdx };
   } finally {
     db.close();
   }
-}
-
-function readVarint(buf: Uint8Array, offset: number): { value: number; next: number } | undefined {
-  let value = 0;
-  let shift = 0;
-  let i = offset;
-  while (i < buf.length && shift <= 49) {
-    const b = buf[i++]!;
-    value += (b & 0x7f) * 2 ** shift;
-    if ((b & 0x80) === 0) return { value, next: i };
-    shift += 7;
-  }
-  return undefined;
-}
-
-function scanProtobufFields(
-  buf: Uint8Array,
-  onField: (fieldNumber: number, wireType: number, bytes?: Uint8Array) => boolean | void,
-): void {
-  let i = 0;
-  while (i < buf.length) {
-    const tag = readVarint(buf, i);
-    if (!tag) return;
-    i = tag.next;
-    const fieldNumber = Math.floor(tag.value / 8);
-    const wireType = tag.value & 7;
-    if (wireType === 0) {
-      const v = readVarint(buf, i);
-      if (!v) return;
-      i = v.next;
-      if (onField(fieldNumber, wireType) === true) return;
-    } else if (wireType === 1) {
-      if (i + 8 > buf.length) return;
-      i += 8;
-      if (onField(fieldNumber, wireType) === true) return;
-    } else if (wireType === 2) {
-      const len = readVarint(buf, i);
-      if (!len || i + len.value > buf.length) return;
-      const start = len.next;
-      const end = start + len.value;
-      if (end > buf.length) return;
-      const slice = buf.subarray(start, end);
-      i = end;
-      if (onField(fieldNumber, wireType, slice) === true) return;
-    } else if (wireType === 5) {
-      if (i + 4 > buf.length) return;
-      i += 4;
-      if (onField(fieldNumber, wireType) === true) return;
-    } else {
-      return;
-    }
-  }
-}
-
-/**
- * Inspect a `PLANNER_RESPONSE` step payload (protobuf) and return `true` if its
- * `planner_response` body (top-level field 20) carries one or more `tool_calls` (field 7).
- */
-export function plannerPayloadHasToolCalls(payload: Uint8Array | null | undefined): boolean {
-  if (!payload || payload.byteLength === 0) return false;
-  let found = false;
-  scanProtobufFields(payload, (fieldNumber, wireType, bytes) => {
-    if (fieldNumber === 20 && wireType === 2 && bytes) {
-      scanProtobufFields(bytes, (innerField, innerWire) => {
-        if (innerField === 7 && innerWire === 2) {
-          found = true;
-          return true;
-        }
-      });
-      return true;
-    }
-  });
-  return found;
 }

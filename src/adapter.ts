@@ -7,7 +7,8 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import { AgyModelCatalog } from './catalog.js';
-import type { AgyLogger } from './logging.js';
+import { providerDisplayName } from './config.js';
+import { errorMessage, type AgyLogger } from './logging.js';
 import { LoopbackMcpBridge } from './mcp-bridge.js';
 import { extractReplayMetadata, type ImageBytesLoader } from './session-sync.js';
 import type { ResolvedAgyAcpConfig } from './types.js';
@@ -24,7 +25,7 @@ export class AgyAcpAdapter extends LlmAdapter {
   readonly #pool: AgyWorkerPool;
   #lastTierName?: string;
   #onCatalogError?: (error: string | undefined) => void;
-  #onTierUpdated?: (tierName: string | undefined) => void;
+  #onTierUpdated?: () => void;
 
   constructor(opts: {
     getConfig: () => ResolvedAgyAcpConfig;
@@ -40,7 +41,8 @@ export class AgyAcpAdapter extends LlmAdapter {
     /** Persisted session digest index file (`dshHomePath('state', 'dsh-agy-native', 'session-digests.json')`); in memory only when absent. */
     digestIndexPath?: string;
     onCatalogError?: (error: string | undefined) => void;
-    onTierUpdated?: (tierName: string | undefined) => void;
+    /** The discovered tier changed, so the provider's display name changed with it. */
+    onTierUpdated?: () => void;
     /** The exposed catalog (ids, order, windows, default efforts, tier) changed; DSH reloads `listModels()`. */
     onCatalogChanged?: () => void;
   }) {
@@ -54,11 +56,11 @@ export class AgyAcpAdapter extends LlmAdapter {
     this.#catalog = new AgyModelCatalog({
       cacheDir: opts.cacheDir,
       getPolicy: () => {
-        const cfg = this.#getConfig();
+        const config = this.#getConfig();
         return {
-          models: cfg.models,
-          ...(cfg.reasoning ? { reasoning: cfg.reasoning } : {}),
-          maxContextWindow: cfg.maxContextWindow,
+          models: config.models,
+          ...(config.reasoning ? { reasoning: config.reasoning } : {}),
+          maxContextWindow: config.maxContextWindow,
         };
       },
       logger: opts.logger,
@@ -85,39 +87,32 @@ export class AgyAcpAdapter extends LlmAdapter {
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
-    const cfg = this.#getConfig();
-    const tierName = this.#catalog.tier?.name;
-    const displayName =
-      tierName && cfg.providerName === 'Antigravity (AGY ACP)'
-        ? `Antigravity (${tierName})`
-        : cfg.providerName;
     return {
       id: provider,
-      name: displayName,
+      name: providerDisplayName(this.#getConfig().providerName, this.#catalog.tier?.name),
     };
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     try {
       await this.#pool.ensureCatalogLoaded();
-      this.#notifyTierIfChanged();
       this.#onCatalogError?.(undefined);
     } catch (err) {
-      this.#onCatalogError?.(err instanceof Error ? err.message : String(err));
+      this.#onCatalogError?.(errorMessage(err));
       if (!this.#catalog.snapshot) return [];
     }
     // A volatile config edit (models[], reasoning, maxContextWindow) applies to the exposed
-    // list here; `refresh()` announces it so open selectors reload.
-    this.#catalog.refresh();
+    // list here and, when it changes what is exposed, is announced so open selectors reload.
+    const infos = this.#catalog.toLlmModelInfos(provider);
     this.#notifyTierIfChanged();
-    return this.#catalog.toLlmModelInfos(provider);
+    return infos;
   }
 
   #notifyTierIfChanged(): void {
     const nextTier = this.#catalog.tier?.name;
     if (nextTier !== this.#lastTierName) {
       this.#lastTierName = nextTier;
-      this.#onTierUpdated?.(nextTier);
+      this.#onTierUpdated?.();
     }
   }
 
@@ -148,7 +143,7 @@ export class AgyAcpAdapter extends LlmAdapter {
         this.#onCatalogError?.(undefined);
       } catch (err) {
         if (signal?.aborted) throw err;
-        this.#onCatalogError?.(err instanceof Error ? err.message : String(err));
+        this.#onCatalogError?.(errorMessage(err));
       }
     }
     return this.#catalog.toResolvedModelInfo(provider, model);

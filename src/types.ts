@@ -30,23 +30,30 @@ export interface AcpSubscriptionTier {
   upgradeUri?: string;
 }
 
-/** Grouped model family route exposed to DSH selectors and `resolveModel()`. */
-export interface CatalogModelEntry {
-  /** Base family ID exposed in DSH (e.g. `gemini-4-carbon`) or standalone ID. */
+/** A model family with reasoning levels; `defaultEffort` is always one of `effortToRawModelId`'s keys. */
+export interface EffortFamilyEntry {
+  /** Family ID exposed in DSH (e.g. `gemini-4-carbon`). */
   id: string;
-  /** Clean display name without effort suffix (e.g. `Gemini 4 Carbon`). */
+  /** Display name without effort suffix (e.g. `Gemini 4 Carbon`). */
   name: string;
   /** Description shown in model selectors. */
   description?: string;
-  /** Map from effort slug (`low` | `medium` | `high` | `xhigh`) to raw `agy` modelId. */
+  /** Effort slug (`low` | `medium` | `high` | `xhigh` …) to raw `agy` modelId; never empty. */
   effortToRawModelId: ReadonlyMap<AgyEffortSlug, string>;
-  /** Default effort slug when `effortToRawModelId` is non-empty. */
-  defaultEffort?: AgyEffortSlug;
-  /** Standalone raw modelId when the model has no effort variants. */
-  standaloneRawModelId?: string;
-  /** Context window in tokens. */
+  defaultEffort: AgyEffortSlug;
   contextWindow: number;
 }
+
+/** A model `agy` advertises under one raw ID with no reasoning levels; `id` is that raw ID. */
+export interface StandaloneModelEntry {
+  id: string;
+  name: string;
+  description?: string;
+  contextWindow: number;
+}
+
+/** Grouped model family route exposed to DSH selectors and `resolveModel()`. */
+export type CatalogModelEntry = EffortFamilyEntry | StandaloneModelEntry;
 
 /** Snapshot of discovered models and account tier from `agy acp`. */
 export interface CatalogSnapshot {
@@ -109,8 +116,8 @@ export type McpToolResultContentItem =
 
 /** Payload accepted when settling a pending MCP `tools/call` invocation. */
 export interface McpToolCallResolution {
-  content?: readonly McpToolResultContentItem[];
-  text?: string;
+  /** Non-empty: an empty tool output is normalized to one empty text item before it gets here. */
+  content: readonly McpToolResultContentItem[];
   isError?: boolean;
 }
 
@@ -136,7 +143,6 @@ export interface AgyReplayMetadata {
   dshSessionId?: string;
   acpSessionId: string;
   rawModelId: string;
-  syncedMessageCount: number;
   lastAnchorId?: string;
   toolsFingerprint: string;
   historyPrefixDigest?: string;

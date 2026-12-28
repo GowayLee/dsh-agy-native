@@ -5,12 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  AGY_PRE_CHECKPOINT_CONTEXT_CAP,
   AGY_STEP_TYPE_MCP_TOOL,
   AGY_STEP_TYPE_PLANNER_RESPONSE,
   AGY_STEP_TYPE_USER_INPUT,
+  AcpRpcError,
   AgyModelCatalog,
-  DEFAULT_MAX_CONTEXT_WINDOW,
   GEMINI_DUMMY_THOUGHT_SIGNATURE,
   LoopbackMcpBridge,
   MAX_USER_INPUT_STEP_BYTES,
@@ -19,7 +18,6 @@ import {
   buildIncrementalPromptParts,
   buildInitialTurnPromptParts,
   buildMcpToolResultContent,
-  clampEffectiveContextWindow,
   classifyInBandAgyApiError,
   computeHistoryPrefixDigest,
   computeToolsFingerprint,
@@ -35,7 +33,6 @@ import {
   isStaleHostSpawnError,
   mapAcpUsageToDsh,
   planSessionSync,
-  plannerPayloadHasToolCalls,
   resolveAgyAcpConfig,
   resolveAgyBinary,
   sanitizeMcpToolArguments,
@@ -122,7 +119,7 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
     assert.deepEqual([...hydrogen.effortToRawModelId.keys()], ['low', 'medium', 'high', 'extra', 'xhigh', 'max']);
     assert.equal(hydrogen.defaultEffort, 'high');
 
-    const catalog = new AgyModelCatalog(tmpDir);
+    const catalog = new AgyModelCatalog({ cacheDir: tmpDir });
     // Before catalog is populated, do not blindly synthesize `${model}-${effort}` suffixes.
     assert.equal(catalog.resolveRawModelId('gemini-4-carbon', 'medium'), 'gemini-4-carbon');
     assert.equal(catalog.resolveRawModelId('gemini-pro-orchestrator', 'medium'), 'gemini-pro-orchestrator');
@@ -144,7 +141,7 @@ test('AgyModelCatalog groups families, supports Hydrogen xhigh, and persists cac
     assert.equal(resolveAgyAcpConfig({}).maxToolOutputBytes, 0);
     assert.equal(truncateToolOutputUtf8('x'.repeat(250_000), 0).length, 250_000);
 
-    const reloaded = new AgyModelCatalog(tmpDir);
+    const reloaded = new AgyModelCatalog({ cacheDir: tmpDir });
     assert.equal(reloaded.tier?.name, 'Google AI Ultra');
     const infos = reloaded.toLlmModelInfos('agy-acp');
     assert.equal(infos.length, 4);
@@ -272,11 +269,12 @@ test('LoopbackMcpBridge enforces token auth; the mailbox coalesces calls, and on
     // Claimed = exactly what the streaming step handed to DSH; staged calls are not "dispatched".
     assert.deepEqual([...endpoint.getDispatchedCallIds()].sort(), [itemA.toolCallId, itemB.toolCallId].sort());
     assert.equal(endpoint.claimStagedCalls().length, 0, 'claiming is atomic: nothing left staged');
-    assert.equal(endpoint.resolveToolCall('never-claimed', { text: 'x' }), 'not-claimed');
+    const asText = (text) => ({ content: [{ type: 'text', text }] });
+    assert.equal(endpoint.resolveToolCall('never-claimed', asText('x')), 'not-claimed');
 
-    assert.equal(endpoint.resolveToolCall(itemA.toolCallId, { text: 'RES_A' }), 'resolved');
-    assert.equal(endpoint.resolveToolCall(itemB.toolCallId, { text: 'RES_B', isError: true }), 'resolved');
-    assert.equal(endpoint.resolveToolCall(itemA.toolCallId, { text: 'again' }), 'not-claimed', 'a call resolves at most once');
+    assert.equal(endpoint.resolveToolCall(itemA.toolCallId, asText('RES_A')), 'resolved');
+    assert.equal(endpoint.resolveToolCall(itemB.toolCallId, { ...asText('RES_B'), isError: true }), 'resolved');
+    assert.equal(endpoint.resolveToolCall(itemA.toolCallId, asText('again')), 'not-claimed', 'a call resolves at most once');
     assert.equal(endpoint.pendingCount, 0);
 
     const [resA, resB] = await Promise.all([callA.then((r) => r.json()), callB.then((r) => r.json())]);
@@ -467,18 +465,17 @@ test('formatHarnessGuidelines & buildInitialTurnPromptParts strip third-party pe
     'Use the read tool — not shell commands like cat — to inspect text files.',
   ].join('\n');
 
-  const guidelines = formatHarnessGuidelines(rawSystem, true);
+  // Without bridge tool names no routing section is added; only the cleaned persona remains.
+  const guidelines = formatHarnessGuidelines(rawSystem, undefined);
   assert.ok(guidelines);
   assert.doesNotMatch(guidelines, /powered by DeepSeek Harness/i);
   assert.doesNotMatch(guidelines, /You are a coding agent/i);
-  assert.match(guidelines, /mcp_dsh_<tool_name>/);
-  assert.match(guidelines, /brain\//);
+  assert.doesNotMatch(guidelines, /mcp_dsh_|DSH MCP server|brain\//);
   assert.match(guidelines, /Use the read tool/);
-  assert.equal(formatHarnessGuidelines(undefined, false), undefined);
+  assert.equal(formatHarnessGuidelines(undefined, undefined), undefined);
 
   const parts = await buildInitialTurnPromptParts({
     systemPrompt: rawSystem,
-    bridgeToolNames: true,
     messages: [
       {
         id: 'human-1',
@@ -605,9 +602,9 @@ test('hostExeMismatch reports only a running image that is an older incarnation 
 });
 
 test('isStaleHostSpawnError matches only the -32603 fork/exec flavour of session/new failures', () => {
-  assert.equal(isStaleHostSpawnError(Object.assign(new Error('Failed to start a Antigravity process for the session: starting worker: fork/exec /home/u/.local/bin/agy.1.old: no such file or directory'), { code: -32603 })), true);
-  assert.equal(isStaleHostSpawnError(Object.assign(new Error('Failed to start Antigravity: language server failed to start: must not be absolute'), { code: -32603 })), false);
-  assert.equal(isStaleHostSpawnError(Object.assign(new Error('starting worker: fork/exec failed'), { code: -32000 })), false);
+  assert.equal(isStaleHostSpawnError(new AcpRpcError(-32603, 'Failed to start a Antigravity process for the session: starting worker: fork/exec /home/u/.local/bin/agy.1.old: no such file or directory')), true);
+  assert.equal(isStaleHostSpawnError(new AcpRpcError(-32603, 'Failed to start Antigravity: language server failed to start: must not be absolute')), false);
+  assert.equal(isStaleHostSpawnError(new AcpRpcError(-32000, 'starting worker: fork/exec failed')), false);
   assert.equal(isStaleHostSpawnError(new Error('starting worker')), false);
   assert.equal(isStaleHostSpawnError(undefined), false);
 });
@@ -1165,16 +1162,12 @@ test('trajectory split loads only current images and keeps consecutive teammate 
 test('AgyModelCatalog caps Gemini 1M contextWindow to 500k by default so DSH compaction preempts agy silent CHECKPOINT', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cap-test-'));
   try {
-    assert.equal(DEFAULT_MAX_CONTEXT_WINDOW, 500_000);
-    assert.equal(AGY_PRE_CHECKPOINT_CONTEXT_CAP, 500_000);
-    assert.equal(clampEffectiveContextWindow(1_048_576, 500_000), 500_000);
-    assert.equal(clampEffectiveContextWindow(200_000, 500_000), 200_000);
-    assert.equal(clampEffectiveContextWindow(1_048_576, 0), 1_048_576);
-
     let dynamicCap = 500_000;
+    let changes = 0;
     const catalog = new AgyModelCatalog({
       cacheDir: tmpDir,
       getPolicy: () => ({ models: [], maxContextWindow: dynamicCap }),
+      onChange: () => { changes += 1; },
     });
     catalog.update([
       { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
@@ -1182,13 +1175,15 @@ test('AgyModelCatalog caps Gemini 1M contextWindow to 500k by default so DSH com
       { modelId: 'claude-sonnet-5.5', name: 'Claude Sonnet 5.5' },
     ]);
     catalog.recordContextWindow('gemini-4-carbon-medium', 1_048_576);
+    assert.equal(changes, 1, 'the reported window is already the capped one, so there is nothing new to announce');
 
     assert.equal(catalog.toResolvedModelInfo('agy-acp', 'gemini-4-carbon').context.contextWindow, 500_000);
     assert.equal(catalog.toResolvedModelInfo('agy-acp', 'claude-sonnet-5.5').context.contextWindow, 200_000);
 
     dynamicCap = 0; // Uncapped, read live (a volatile config edit applies without a rebuild)
     assert.equal(catalog.toResolvedModelInfo('agy-acp', 'gemini-4-carbon').context.contextWindow, 1_048_576);
-    assert.equal(catalog.refresh(), true, 'the cap change is announced to open selectors');
+    catalog.toLlmModelInfos('agy-acp');
+    assert.equal(changes, 2, 'the cap change is announced to open selectors');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1550,7 +1545,6 @@ test('planSessionSync resumes same ACP session after aborted tool turn when a ne
   });
   assert.equal(afterAbort.kind, 'resume-incremental');
   assert.equal(afterAbort.resumeAcpSessionId, 'acp-sess-keep-cache');
-  assert.equal(afterAbort.anchorHadToolCalls, true);
 
   // 2. Mid-tool crash with ONLY tool result (no new user turn yet) -> cold SQLite trajectory rebuild
   const midCrash = planSessionSync({

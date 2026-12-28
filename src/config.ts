@@ -1,5 +1,5 @@
+import type { Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
-import { isVolatile } from '@deepseek-ai/cosmokit';
 import { REASONING_LEVELS, type AgyModelRule, type AgyReasoningLevel, type ResolvedAgyAcpConfig } from './types.js';
 
 export const DEFAULT_PROVIDER_ID = 'agy-acp';
@@ -108,88 +108,61 @@ export const Config = z.object({
     .description('Days to keep AGY trajectory files inside the plugin-owned isolated data directory (0 disables age-based cleanup). Never touches ~/.gemini.'),
 });
 
-export type RawPluginConfig = Record<string, unknown>;
-
-export function unwrapVolatileConfig(raw: RawPluginConfig = {}): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(raw).map(([key, value]) => [key, isVolatile(value) ? value.get() : value]),
-  );
+/** The `Config` output Cordis hands to `apply()`; volatile fields are live references that follow settings edits. */
+export interface PluginConfig {
+  providerId: string;
+  providerName: Volatile<string>;
+  agyPath: Volatile<string>;
+  workingDirectory: Volatile<string>;
+  idleMinutes: Volatile<number>;
+  batchWindowMs: Volatile<number>;
+  startupTimeoutMs: Volatile<number>;
+  requestTimeoutMs: Volatile<number>;
+  maxToolOutputBytes: Volatile<number>;
+  maxContextWindow: Volatile<number>;
+  reasoning: Volatile<AgyReasoningLevel | undefined>;
+  models: Volatile<AgyModelRule[]>;
+  resumeSessions: Volatile<boolean>;
+  sessionRetentionDays: Volatile<number>;
 }
 
-export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpConfig {
-  const plain = unwrapVolatileConfig(raw);
-  const providerId =
-    typeof plain.providerId === 'string' && plain.providerId.trim()
-      ? plain.providerId.trim()
-      : DEFAULT_PROVIDER_ID;
-  const providerName =
-    typeof plain.providerName === 'string' && plain.providerName.trim()
-      ? plain.providerName.trim()
-      : DEFAULT_PROVIDER_NAME;
-  const agyPath =
-    typeof plain.agyPath === 'string' && plain.agyPath.trim() ? plain.agyPath.trim() : undefined;
-  const workingDirectory =
-    typeof plain.workingDirectory === 'string' && plain.workingDirectory.trim()
-      ? plain.workingDirectory.trim()
-      : undefined;
+/** Validate raw input through `Config` (the one validator) and resolve it; for programmatic use, since Cordis validates before `apply()`. */
+export function resolveAgyAcpConfig(raw: Parameters<typeof Config>[0]): ResolvedAgyAcpConfig {
+  return toResolvedAgyAcpConfig(Config(raw));
+}
 
-  const idleMinutes = Math.max(0, Number(plain.idleMinutes ?? 60));
-  const idleTtlMs = Number.isFinite(idleMinutes) ? Math.round(idleMinutes * 60_000) : 3_600_000;
-  const batchWindowMs = Math.min(500, Math.max(0, Number(plain.batchWindowMs ?? 25)));
-  const startupTimeoutMs = Math.max(3000, Number(plain.startupTimeoutMs ?? 30_000) || 30_000);
-  const requestTimeoutMs = Math.max(0, Number(plain.requestTimeoutMs ?? 0) || 0);
-  const rawMaxBytes = Number(plain.maxToolOutputBytes ?? 0);
-  const maxToolOutputBytes =
-    Number.isFinite(rawMaxBytes) && rawMaxBytes > 0 ? Math.floor(rawMaxBytes) : 0;
-  const rawMaxContextWindow = Number(plain.maxContextWindow ?? DEFAULT_MAX_CONTEXT_WINDOW);
-  const maxContextWindow =
-    Number.isFinite(rawMaxContextWindow) && rawMaxContextWindow >= 0
-      ? Math.round(rawMaxContextWindow)
-      : DEFAULT_MAX_CONTEXT_WINDOW;
-  const models = parseModelRules(plain.models);
-  const requestedLevel = plain.reasoning;
-  const reasoning = isReasoningLevel(requestedLevel) ? requestedLevel : undefined;
-  const resumeSessions = plain.resumeSessions !== false;
-  const rawRetentionDays = Number(plain.sessionRetentionDays ?? 7);
-  const sessionRetentionDays = Number.isFinite(rawRetentionDays) && rawRetentionDays > 0 ? Math.floor(rawRetentionDays) : 0;
-
+/** Resolve the already validated object Cordis handed `apply()`; every volatile field is read live, so call it per use, not once. */
+export function toResolvedAgyAcpConfig(config: PluginConfig): ResolvedAgyAcpConfig {
+  const reasoning = config.reasoning.get();
   return {
-    providerId,
-    providerName,
-    agyPath,
-    workingDirectory,
-    idleTtlMs,
-    batchWindowMs,
-    startupTimeoutMs,
-    requestTimeoutMs,
-    maxToolOutputBytes,
-    maxContextWindow,
+    providerId: config.providerId,
+    providerName: config.providerName.get(),
+    agyPath: config.agyPath.get() || undefined,
+    workingDirectory: config.workingDirectory.get() || undefined,
+    idleTtlMs: config.idleMinutes.get() * 60_000,
+    batchWindowMs: config.batchWindowMs.get(),
+    startupTimeoutMs: config.startupTimeoutMs.get(),
+    requestTimeoutMs: config.requestTimeoutMs.get(),
+    maxToolOutputBytes: config.maxToolOutputBytes.get(),
+    maxContextWindow: config.maxContextWindow.get(),
     ...(reasoning ? { reasoning } : {}),
-    models,
-    resumeSessions,
-    sessionRetentionDays,
+    models: dedupeModelRules(config.models.get()),
+    resumeSessions: config.resumeSessions.get(),
+    sessionRetentionDays: config.sessionRetentionDays.get(),
   };
 }
 
-function isReasoningLevel(value: unknown): value is AgyReasoningLevel {
-  return typeof value === 'string' && (REASONING_LEVELS as readonly string[]).includes(value);
+/** Only the default provider name carries the discovered tier; a configured name is shown as written. */
+export function providerDisplayName(providerName: string, tierName: string | undefined): string {
+  return tierName && providerName === DEFAULT_PROVIDER_NAME ? `Antigravity (${tierName})` : providerName;
 }
 
-/** `models[]` rows with a usable ID; a family listed twice is exposed once, at its first position. */
-function parseModelRules(raw: unknown): AgyModelRule[] {
-  if (!Array.isArray(raw)) return [];
-  const rules: AgyModelRule[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const { id, contextWindow, reasoning } = item as Record<string, unknown>;
-    if (typeof id !== 'string' || !id.trim()) continue;
-    if (rules.some((rule) => rule.id === id.trim())) continue;
-    const window = Number(contextWindow);
-    rules.push({
-      id: id.trim(),
-      ...(Number.isFinite(window) && window > 0 ? { contextWindow: Math.round(window) } : {}),
-      ...(isReasoningLevel(reasoning) ? { reasoning } : {}),
-    });
-  }
-  return rules;
+/** A family listed twice is exposed once, at its first position. */
+function dedupeModelRules(rows: readonly AgyModelRule[]): AgyModelRule[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    if (seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
 }

@@ -1,7 +1,8 @@
 // Regressions for the post-refactor review: rewind detection across idle reclaim and restarts
 // (persisted digest index), the start-up sweep sparing sessions a request is about to resume,
 // reaping a host that sent a malformed frame but kept running, idle reclaim never handing a
-// disposing slot to a new request, and one-shot files removed after a gap abort. Offline only: fake `agy`, temporary directories.
+// disposing slot to a new request, one-shot files removed after a gap abort, and an error frame
+// that lands after its host exited still reaching the prompt it answers. Offline only: fake `agy`, temporary directories.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -209,6 +210,23 @@ test('a host that sends a malformed frame and keeps running is killed and its te
   assert.ok(f.logs.some(([level, msg]) => level === 'error' && /Malformed JSON-RPC frame/.test(msg)), 'the fatal close is logged');
   await waitFor(() => !isAlive(pid));
   await waitFor(() => !fs.existsSync(tempCwd));
+});
+
+// ------------------------------------------------------------------ 'exit' before stdout drain
+
+test('an error frame still in the pipe when its host exits rejects the prompt with that frame, not a generic exit', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const adapter = f.makeAdapter();
+  const u1 = user('ECHO_PROMPT Turn 1', 'u1');
+  const t1 = await f.run(adapter, 'conv', [u1]);
+  const pid = Number(/fake-sess-(\d+)-/.exec(acpSessionOf(t1))[1]);
+  fs.writeFileSync(path.join(f.dir, 'crash-after-frame'), '1');
+  const turn = f.run(adapter, 'conv', [u1, assistantFrom(t1, 'a1'), user('ECHO_PROMPT Turn 2', 'u2')]);
+  // A dead pid lingers as a zombie until the client reaps it, and that reap is what emits 'exit':
+  // once the pid is gone the adapter has handled the exit, so the frame now lands strictly after it.
+  await waitFor(() => !isAlive(pid));
+  fs.writeFileSync(path.join(f.dir, 'release-crash-frame'), '1');
+  await assert.rejects(turn, /CRASH_AFTER_FRAME_MARKER/);
 });
 
 // ------------------------------------------------------------------ P2 idle reclaim vs. new request
