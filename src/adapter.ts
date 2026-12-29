@@ -40,6 +40,12 @@ export class AgyAcpAdapter extends LlmAdapter {
     transportIdleGraceMs?: number;
     /** Plugin-owned AGY data root (`--gemini-dir`), normally `dshHomePath('cache', 'dsh-agy-native', 'gemini')`. */
     geminiDir?: string;
+    /**
+     * Working directory used when `workingDirectory` is empty, normally `dshHomePath('cache', 'dsh-agy-native', 'workspace')`.
+     * `agy` writes the cwd into its system prompt, so it must stay the same across hosts for `session/resume` to hit the prefix cache.
+     * Without it each host gets a throwaway temp directory.
+     */
+    defaultWorkingDirectory?: string;
     /** Persisted session digest index file (`dshHomePath('state', 'dsh-agy-native', 'session-digests.json')`); in memory only when absent. */
     digestIndexPath?: string;
     onCatalogError?: (error: string | undefined) => void;
@@ -50,9 +56,15 @@ export class AgyAcpAdapter extends LlmAdapter {
   }) {
     super();
     const baseConfig = opts.getConfig;
-    this.#getConfig = opts.geminiDir
-      ? () => ({ ...baseConfig(), geminiDir: opts.geminiDir })
-      : baseConfig;
+    const { geminiDir, defaultWorkingDirectory } = opts;
+    this.#getConfig = () => {
+      const config = baseConfig();
+      return {
+        ...config,
+        ...(geminiDir ? { geminiDir } : {}),
+        ...(!config.workingDirectory && defaultWorkingDirectory ? { workingDirectory: defaultWorkingDirectory } : {}),
+      };
+    };
     // The adapter owns the catalog so its policy always follows the live config; the cache
     // directory is the only thing a host contributes.
     this.#catalog = new AgyModelCatalog({

@@ -66,7 +66,7 @@ dsh plugin --profile web add -w ./dsh-agy-native-<version>.tgz
 | `providerId` | `"agy-acp"` | 注册到 `ctx.llm` 的 Provider 路由 ID。 |
 | `providerName` | `"Antigravity (AGY ACP)"` | 选择器里的显示名，探测到订阅等级后显示为 `Antigravity (Google AI Ultra)`。 |
 | `agyPath` | `""` | `agy` 的显式路径。留空时依次解析 `AGY_BIN`、`~/.local/bin/agy`、`PATH`。 |
-| `workingDirectory` | `""` | 传给 `agy acp` 的工作目录，留空则使用隔离的临时目录。 |
+| `workingDirectory` | `""` | 传给 `agy acp` 的工作目录。留空时使用固定的空目录 `$DSH_HOME/cache/dsh-agy-native/workspace`：`agy` 把 cwd 写进系统提示词，路径固定才能让重启或空闲回收后的 `session/resume` 继续命中前缀缓存。 |
 | `idleMinutes` | `60` | ACP 会话闲置多少分钟后关闭，`0` 表示常驻。 |
 | `batchWindowMs` | `25` | 把并发 MCP 工具调用合并成一个 DSH 并行批次的窗口。 |
 | `startupTimeoutMs` | `30000` | `agy acp` 握手与 `session/new` 的超时。 |

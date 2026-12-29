@@ -66,7 +66,7 @@ Every field is a live setting in **DSH Settings → Plugins** (volatile fields a
 | `providerId` | `"agy-acp"` | Provider route registered in `ctx.llm`. |
 | `providerName` | `"Antigravity (AGY ACP)"` | Display name in selectors; enriched with the subscription tier (`Antigravity (Google AI Ultra)`). |
 | `agyPath` | `""` | Explicit path to `agy`. When empty the adapter resolves `AGY_BIN`, `~/.local/bin/agy`, then `PATH`. |
-| `workingDirectory` | `""` | Working directory passed to `agy acp`; an isolated temporary directory when empty. |
+| `workingDirectory` | `""` | Working directory passed to `agy acp`. When empty, the fixed empty directory `$DSH_HOME/cache/dsh-agy-native/workspace`: `agy` writes the cwd into its system prompt, so a stable path keeps `session/resume` on the prefix cache after a restart or idle reclaim. |
 | `idleMinutes` | `60` | Minutes of inactivity before an ACP session is closed (`0` keeps it warm). |
 | `batchWindowMs` | `25` | Window that coalesces concurrent MCP tool calls into one DSH parallel batch. |
 | `startupTimeoutMs` | `30000` | Timeout for the `agy acp` handshake and `session/new`. |

@@ -31,7 +31,7 @@ export const Config = z.object({
     .string()
     .default('')
     .volatile()
-    .description('Optional working directory passed to `agy acp` (leave empty to use an isolated temp directory).'),
+    .description('Optional working directory passed to `agy acp` (leave empty to use the plugin-owned empty directory under the DSH cache).'),
   idleMinutes: z
     .natural()
     .min(0)

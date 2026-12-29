@@ -212,6 +212,29 @@ test('a host that sends a malformed frame and keeps running is killed and its te
   await waitFor(() => !fs.existsSync(tempCwd));
 });
 
+// ------------------------------------------------------------------ stable default cwd across hosts
+
+test('without workingDirectory, every host runs in the same default cwd, which outlives the adapter', { timeout: 15000 }, async t => {
+  const f = fixture(t, { workingDirectory: false });
+  const defaultWorkingDirectory = path.join(f.dir, 'workspace');
+  const cwdOf = chunks => fs.readlinkSync(`/proc/${Number(/fake-sess-(\d+)-/.exec(acpSessionOf(chunks))[1])}/cwd`);
+  const u1 = user('ECHO_PROMPT Turn 1', 'u1');
+  let adapter = f.makeAdapter({}, { defaultWorkingDirectory });
+  const t1 = await f.run(adapter, 'conv', [u1]);
+  assert.equal(cwdOf(t1), defaultWorkingDirectory, 'the first host runs in the default cwd');
+  await adapter.dispose();
+  assert.ok(fs.existsSync(defaultWorkingDirectory), 'disposing the host keeps the default cwd');
+
+  adapter = f.makeAdapter({}, { defaultWorkingDirectory });
+  const t2 = await f.run(adapter, 'conv', [u1, assistantFrom(t1, 'a1'), user('ECHO_PROMPT Turn 2', 'u2')]);
+  assert.equal(acpSessionOf(t2), acpSessionOf(t1), 'the session is resumed');
+  // The resumed session keeps its id (and the old pid in it), so look the new host up by its cwd.
+  const hostsInDefaultCwd = fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).filter(pid => {
+    try { return fs.readlinkSync(`/proc/${pid}/cwd`) === defaultWorkingDirectory; } catch { return false; }
+  });
+  assert.ok(hostsInDefaultCwd.length > 0, 'the resuming host runs in the same cwd');
+});
+
 // ------------------------------------------------------------------ 'exit' before stdout drain
 
 test('an error frame still in the pipe when its host exits rejects the prompt with that frame, not a generic exit', { timeout: 15000 }, async t => {

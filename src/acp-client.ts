@@ -209,6 +209,8 @@ export class AcpWorkerClient {
     this.#agyPath = opts.agyPath;
     if (opts.cwd) {
       this.#cwd = opts.cwd;
+      // Recreated on demand, so deleting the plugin cache never breaks the next spawn.
+      fs.mkdirSync(this.#cwd, { recursive: true });
     } else {
       this.#tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-native-'));
       this.#cwd = this.#tempCwd;

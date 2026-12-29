@@ -51,6 +51,8 @@ export function apply(ctx: Context, config: PluginConfig): void {
     getConfig: settings,
     geminiDir: homePath('cache', 'dsh-agy-native', 'gemini'),
     cacheDir: homePath('cache', 'dsh-agy-native'),
+    // Stable empty cwd: agy puts it in the system prompt, so a per-host temp dir would bust the cache on every resume.
+    defaultWorkingDirectory: homePath('cache', 'dsh-agy-native', 'workspace'),
     // Which history step each ACP session last synced; losing it only weakens the rewind check.
     digestIndexPath: homePath('state', 'dsh-agy-native', 'session-digests.json'),
     loadImage,
