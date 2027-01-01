@@ -31,7 +31,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
     ref: ImageAttachmentRef,
     signal?: AbortSignal,
   ) => {
-    const attachments = ctx.get('attachments', false);
+    const attachments = ctx.get('attachments');
     if (!attachments) return undefined;
     const stored = await attachments.readImage(ref, signal);
     return {
